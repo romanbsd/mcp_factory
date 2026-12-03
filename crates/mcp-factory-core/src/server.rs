@@ -145,7 +145,7 @@ impl McpProxyServer {
     fn resolve_and_validate(
         &self,
         name: &str,
-        args: &Value,
+        args: &mut Value,
         check_permission: impl FnOnce(&ToolSpec) -> Result<(), ProxyError>,
     ) -> Result<&ToolSpec, ProxyError> {
         let tool = self
@@ -155,6 +155,9 @@ impl McpProxyServer {
             .or_else(|| self.inner.operations.get(name))
             .ok_or_else(|| ProxyError::ToolNotFound(name.into()))?;
         check_permission(tool)?;
+        if let ExecutionKind::Rest(operation) = &tool.execution {
+            operation.normalize_query_aliases(args, &tool.input_schema)?;
+        }
         if self.inner.tools.get(name).is_some() {
             self.inner.tools.validate(name, args)?;
         } else {
@@ -163,10 +166,14 @@ impl McpProxyServer {
         Ok(tool)
     }
 
-    async fn dispatch_by_name(&self, name: &str, args: Value) -> Result<ToolResult, ProxyError> {
+    async fn dispatch_by_name(
+        &self,
+        name: &str,
+        mut args: Value,
+    ) -> Result<ToolResult, ProxyError> {
         self.check_identity()?;
         if self.inner.tools.get(name).is_some() || self.inner.exposed_operations.contains(name) {
-            let tool = self.resolve_and_validate(name, &args, |_| Ok(()))?;
+            let tool = self.resolve_and_validate(name, &mut args, |_| Ok(()))?;
             return self.dispatch(tool, args).await;
         }
         if let Some(tool) = self.inner.custom_tools.get(name) {
@@ -204,9 +211,9 @@ impl OperationInvoker for McpProxyServer {
     async fn invoke_read_only(
         &self,
         name: &str,
-        arguments: Value,
+        mut arguments: Value,
     ) -> Result<ToolResult, ProxyError> {
-        let tool = self.resolve_and_validate(name, &arguments, |tool| {
+        let tool = self.resolve_and_validate(name, &mut arguments, |tool| {
             if tool.hints.read_only != Some(true) {
                 return Err(ProxyError::Validation(format!(
                     "custom tools may invoke only generated read-only tools: {name}"
@@ -219,9 +226,9 @@ impl OperationInvoker for McpProxyServer {
     async fn stream_read_only(
         &self,
         name: &str,
-        arguments: Value,
+        mut arguments: Value,
     ) -> Result<reqwest::Response, ProxyError> {
-        let tool = self.resolve_and_validate(name, &arguments, |tool| {
+        let tool = self.resolve_and_validate(name, &mut arguments, |tool| {
             if tool.hints.read_only != Some(true)
                 || !matches!(tool.execution, ExecutionKind::Rest(_))
             {
@@ -264,7 +271,7 @@ impl OperationInvoker for ScopedInvoker<'_> {
     async fn invoke_mutating(
         &self,
         name: &str,
-        arguments: Value,
+        mut arguments: Value,
     ) -> Result<ToolResult, ProxyError> {
         if !self.allow_mutation {
             return Err(ProxyError::Validation(format!(
@@ -273,7 +280,7 @@ impl OperationInvoker for ScopedInvoker<'_> {
         }
         let tool = self
             .server
-            .resolve_and_validate(name, &arguments, |_| Ok(()))?;
+            .resolve_and_validate(name, &mut arguments, |_| Ok(()))?;
         self.server.dispatch(tool, arguments).await
     }
 }

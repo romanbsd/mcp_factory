@@ -13,19 +13,11 @@ async fn main() -> anyhow::Result<()> {
         transport: "stdio".parse().unwrap_or_default(),
         ..ProxyConfig::default()
     })?;
-    // A config.toml may omit identity fields. Restore the generation-time
-    // defaults so a partial config doesn't silently drop them.
-    if config.server_version == ProxyConfig::default().server_version {
-        config.server_version = env!("CARGO_PKG_VERSION").to_string();
-    }
     if config.base_url.is_empty() {
         config.base_url = "https://androidpublisher.googleapis.com".to_string();
     }
     if config.server_name.is_empty() {
         config.server_name = "google-play-mcp".to_string();
-    }
-    if config.transport == ProxyConfig::default().transport {
-        config.transport = "stdio".parse().unwrap_or_default();
     }
 
     if std::env::args().any(|a| a == "--auth-login") {

@@ -270,21 +270,37 @@ def _verb_annotations(method: str) -> dict[str, bool]:
 
 
 _READ_ONLY_METHODS = frozenset({"get", "head", "options"})
+_ARGUMENT_NAME = re.compile(r"[A-Za-z0-9_.-]{1,64}")
 
 
 def _build_param_inputs(
     path_parameters: list[dict[str, Any]],
     operation_parameters: list[dict[str, Any]],
+    body_fields: list[str],
 ) -> tuple[list[ParamBinding], list[dict[str, Any]]]:
     params: list[ParamBinding] = []
     schema_parts: list[dict[str, Any]] = []
 
-    for parameter in _merged_parameters(path_parameters, operation_parameters):
+    parameters = [
+        parameter
+        for parameter in _merged_parameters(path_parameters, operation_parameters)
+        if parameter["in"] in {"path", "query", "header"}
+    ]
+    reserved_names = {parameter["name"] for parameter in parameters} | set(body_fields)
+    for parameter in parameters:
         name = parameter["name"]
         location = parameter["in"]
-        if location not in {"path", "query", "header"}:
-            continue
-        params.append(ParamBinding(name=name, location=location))
+        wire_name = None
+        if "x-mcp-argument-name" in parameter:
+            alias = parameter["x-mcp-argument-name"]
+            if location != "query" or not isinstance(alias, str) or not _ARGUMENT_NAME.fullmatch(alias):
+                raise ValueError(f"invalid x-mcp-argument-name for {location} parameter {name!r}")
+            if alias != name:
+                if alias in reserved_names:
+                    raise ValueError(f"x-mcp-argument-name {alias!r} for {name!r} conflicts with another argument")
+                reserved_names.add(alias)
+                wire_name, name = name, alias
+        params.append(ParamBinding(name=name, location=location, wire_name=wire_name))
         schema = parameter.get("schema", {"type": "string"})
         if location == "query" and schema.get("type") == "array" and parameter.get("style", "form") == "form" and parameter.get("explode", True) is False:
             # Preserve OpenAPI serialization without changing Discovery's
@@ -352,19 +368,25 @@ def _build_tool_spec(
 ) -> ToolSpec:
     operation_id = operation.get("operationId") or _slugify(f"{method}_{path_name}")
     tool_name = unique_name(sanitize_tool_name(operation_id), seen_names)
-    params, schema_parts = _build_param_inputs(
-        path_parameters=path_parameters,
-        operation_parameters=operation.get("parameters", []),
-    )
     (
         body_fields,
         content_type,
         raw_body,
         body_schema_parts,
     ) = _build_body_inputs(operation=operation)
+    params, schema_parts = _build_param_inputs(
+        path_parameters=path_parameters,
+        operation_parameters=operation.get("parameters", []),
+        body_fields=body_fields,
+    )
     schema_parts.extend(body_schema_parts)
 
     annotations = _verb_annotations(method)
+    if "x-mcp-destructive" in operation:
+        destructive = operation["x-mcp-destructive"]
+        if not isinstance(destructive, bool):
+            raise ValueError(f"x-mcp-destructive must be a boolean for {operation_id!r}")
+        annotations["destructive"] = destructive
     return ToolSpec(
         name=tool_name,
         description=_operation_description(operation, method, path_name),

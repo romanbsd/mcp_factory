@@ -8,6 +8,19 @@ Use `mcp-gen generate --input SCHEMA --output DIR` for one schema. Use
 several schemas into one server. Run `mcp-gen --help` or
 `mcp-gen COMMAND --help` for all filtering, configuration, and packaging flags.
 
+## Alias an OpenAPI query parameter
+
+Set `x-mcp-argument-name` on an OpenAPI query parameter to expose a different
+name in the MCP input schema. For example, a parameter with `name: fields[]`
+and `x-mcp-argument-name: fields` accepts `fields` in tool calls and sends
+`fields[]` upstream using the parameter's OpenAPI serialization settings.
+Aliases must match `[A-Za-z0-9_.-]{1,64}` and be unique within the tool.
+The MCP runtime also accepts the original query argument when that name is
+available, and rejects calls that pass both spellings for the same argument.
+
+Set `x-mcp-destructive: true` on an OpenAPI operation when it can remove data or
+assignments. The value sets the MCP destructive hint independently of the HTTP method.
+
 ## Compose tool profiles
 
 Pass `--tool-config tools.toml` to curate operations and expose named runtime profiles.

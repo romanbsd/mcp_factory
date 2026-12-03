@@ -9,3 +9,5 @@ target/
 .serena/
 .coverage
 .claude/
+.codex/config.toml
+.mcp.json

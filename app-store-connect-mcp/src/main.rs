@@ -13,19 +13,11 @@ async fn main() -> anyhow::Result<()> {
         transport: "stdio".parse().unwrap_or_default(),
         ..ProxyConfig::default()
     })?;
-    // A config.toml may omit identity fields. Restore the generation-time
-    // defaults so a partial config doesn't silently drop them.
-    if config.server_version == ProxyConfig::default().server_version {
-        config.server_version = env!("CARGO_PKG_VERSION").to_string();
-    }
     if config.base_url.is_empty() {
         config.base_url = "https://api.appstoreconnect.apple.com/".to_string();
     }
     if config.server_name.is_empty() {
         config.server_name = "app-store-connect-mcp".to_string();
-    }
-    if config.transport == ProxyConfig::default().transport {
-        config.transport = "stdio".parse().unwrap_or_default();
     }
     // Generated with --compact-jsonapi: on unless config/env sets it.
     if config.compact_jsonapi.is_none() {

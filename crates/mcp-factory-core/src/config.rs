@@ -305,14 +305,31 @@ impl ProxyConfig {
 
     /// Load runtime configuration using an explicit override first, then the
     /// process working directory, then the directory containing the executable.
-    /// Generated defaults are used only when none of those files exists.
+    /// File values override generated defaults, and environment values override both.
     pub fn load_runtime(defaults: Self) -> Result<Self, ProxyError> {
         let explicit = env::var_os("MCP_FACTORY_CONFIG")
             .filter(|value| !value.is_empty())
             .map(PathBuf::from);
         let config = match select_runtime_config_path(explicit, env::current_dir, env::current_exe)?
         {
-            Some(path) => Self::load(path)?,
+            Some(path) => {
+                let contents = std::fs::read_to_string(path)
+                    .map_err(|e| ProxyError::Config(format!("failed to read config: {e}")))?;
+                let mut file: toml::Table = toml::from_str(&contents)
+                    .map_err(|e| ProxyError::Config(format!("failed to parse config: {e}")))?;
+                let mut merged = toml::Table::try_from(defaults)
+                    .map_err(|e| ProxyError::Config(format!("failed to encode defaults: {e}")))?;
+                if let (Some(default_auth), Some(file_auth)) = (
+                    merged.get("auth").and_then(toml::Value::as_table),
+                    file.get_mut("auth").and_then(toml::Value::as_table_mut),
+                ) {
+                    inherit_auth_defaults(default_auth, file_auth);
+                }
+                merged.extend(file);
+                merged
+                    .try_into()
+                    .map_err(|e| ProxyError::Config(format!("failed to parse config: {e}")))?
+            }
             None => defaults,
         };
         config.apply_env_overrides()
@@ -320,6 +337,45 @@ impl ProxyConfig {
 
     pub fn merge_env(self) -> Result<Self, ProxyError> {
         self.apply_env_overrides()
+    }
+}
+
+fn inherit_auth_defaults(defaults: &toml::Table, file: &mut toml::Table) {
+    let Some(auth_type) = file.get("type").and_then(toml::Value::as_str) else {
+        return;
+    };
+    if defaults.get("type").and_then(toml::Value::as_str) != Some(auth_type) {
+        return;
+    }
+    // Keep credentials and adapter options scoped to the same identity.
+    let same_identity = match auth_type {
+        "external" => file.get("provider") == defaults.get("provider"),
+        "oauth2" => ["authorization_endpoint", "token_endpoint", "client_id"]
+            .into_iter()
+            .all(|key| {
+                file.get(key)
+                    .is_none_or(|value| Some(value) == defaults.get(key))
+            }),
+        _ => true,
+    };
+    if same_identity {
+        inherit_table_defaults(defaults, file);
+    }
+}
+
+fn inherit_table_defaults(defaults: &toml::Table, file: &mut toml::Table) {
+    for (key, value) in defaults {
+        match file.get_mut(key) {
+            Some(toml::Value::Table(table)) => {
+                if let Some(default_table) = value.as_table() {
+                    inherit_table_defaults(default_table, table);
+                }
+            }
+            Some(_) => {}
+            None => {
+                file.insert(key.clone(), value.clone());
+            }
+        }
     }
 }
 
@@ -479,6 +535,106 @@ mod tests {
             ..ProxyConfig::default()
         };
         assert!(everything.profile_enabled("signing"));
+    }
+
+    #[test]
+    fn runtime_config_preserves_explicit_core_defaults() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("config.toml");
+        std::fs::write(&config, "transport = 'stdio'\nserver_version = '0.1.0'\n").unwrap();
+        let config_path = config.to_str().unwrap();
+        let defaults = ProxyConfig {
+            base_url: "https://example.test".into(),
+            server_name: "generated".into(),
+            server_version: "2.0.0".into(),
+            transport: TransportMode::Http,
+            ..ProxyConfig::default()
+        };
+        temp_env::with_var("MCP_FACTORY_CONFIG", Some(config_path), || {
+            let explicit = ProxyConfig::load_runtime(defaults.clone()).unwrap();
+            assert_eq!(explicit.transport, TransportMode::Stdio);
+            assert_eq!(explicit.server_version, "0.1.0");
+            assert_eq!(explicit.base_url, defaults.base_url);
+            assert_eq!(explicit.server_name, defaults.server_name);
+            std::fs::write(&config, "").unwrap();
+            let omitted = ProxyConfig::load_runtime(defaults.clone()).unwrap();
+            assert_eq!(omitted.transport, TransportMode::Http);
+            assert_eq!(omitted.server_version, "2.0.0");
+        });
+    }
+
+    #[test]
+    fn runtime_config_keeps_generated_api_key_environment() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("config.toml");
+        let defaults = ProxyConfig {
+            auth: AuthConfig::ApiKeyQuery {
+                param: "generated_key".into(),
+                env_var: "CUSTOM_GENERATED_KEY_ENV".into(),
+            },
+            ..ProxyConfig::default()
+        };
+        temp_env::with_var("MCP_FACTORY_CONFIG", config.to_str(), || {
+            std::fs::write(&config, "[auth]\ntype = 'api_key_query'\nparam = 'key'\n").unwrap();
+            let loaded = ProxyConfig::load_runtime(defaults.clone()).unwrap();
+            assert_eq!(
+                loaded.auth,
+                AuthConfig::ApiKeyQuery {
+                    param: "key".into(),
+                    env_var: "CUSTOM_GENERATED_KEY_ENV".into(),
+                }
+            );
+            std::fs::write(&config, "[auth]\ntype = 'none'\n").unwrap();
+            assert_eq!(
+                ProxyConfig::load_runtime(defaults).unwrap().auth,
+                AuthConfig::None
+            );
+        });
+    }
+
+    #[test]
+    fn external_auth_options_inherit_only_for_the_same_provider() {
+        let defaults: toml::Table = toml::from_str(
+            "type = 'external'\nprovider = 'adapter'\n[options]\nkey_env = 'GENERATED_KEY_ENV'\n[options.nested]\nkeep = true\nreplace = 'old'\n",
+        )
+        .unwrap();
+        let partial =
+            "type = 'external'\nprovider = 'adapter'\n[options.nested]\nreplace = 'new'\n";
+        let mut same: toml::Table = toml::from_str(partial).unwrap();
+        inherit_auth_defaults(&defaults, &mut same);
+        let AuthConfig::External { options, .. } = same.try_into().unwrap() else {
+            panic!("expected external authentication");
+        };
+        assert_eq!(options["key_env"], "GENERATED_KEY_ENV");
+        assert_eq!(
+            options["nested"],
+            serde_json::json!({"keep": true, "replace": "new"})
+        );
+
+        let mut different: toml::Table =
+            toml::from_str("type = 'external'\nprovider = 'other'").unwrap();
+        inherit_auth_defaults(&defaults, &mut different);
+        assert!(different.get("options").is_none());
+    }
+
+    #[test]
+    fn oauth_defaults_are_scoped_to_the_same_client_and_endpoints() {
+        let defaults: toml::Table = toml::from_str(
+            "type = 'oauth2'\nclient_id = 'client'\ntoken_endpoint = 'https://example.test/token'\nclient_secret_env = 'GENERATED_SECRET_ENV'\n",
+        )
+        .unwrap();
+        let mut same: toml::Table =
+            toml::from_str("type = 'oauth2'\nclient_id = 'client'").unwrap();
+        inherit_auth_defaults(&defaults, &mut same);
+        assert_eq!(
+            same["client_secret_env"].as_str(),
+            Some("GENERATED_SECRET_ENV")
+        );
+
+        let mut different: toml::Table =
+            toml::from_str("type = 'oauth2'\ntoken_endpoint = 'https://other.test/token'").unwrap();
+        inherit_auth_defaults(&defaults, &mut different);
+        assert!(different.get("client_secret_env").is_none());
     }
 
     #[test]

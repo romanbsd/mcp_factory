@@ -25,11 +25,13 @@ const PATH_VALUE: &AsciiSet = &NON_ALPHANUMERIC
     .remove(b'_')
     .remove(b'~');
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ParamLocation {
     Path,
     Query,
+    /// A query binding whose upstream name differs from its MCP argument name.
+    QueryAlias(String),
     Header,
 }
 
@@ -53,6 +55,56 @@ pub struct RestOperation {
     pub raw_body: bool,
     #[serde(default)]
     pub media: Option<MediaUploadOperation>,
+}
+
+impl RestOperation {
+    fn legacy_query_key<'a>(
+        &self,
+        binding: &'a ParamBinding,
+        args: &Map<String, Value>,
+        properties: Option<&Value>,
+    ) -> Result<Option<&'a str>, ProxyError> {
+        let ParamLocation::QueryAlias(wire_name) = &binding.location else {
+            return Ok(None);
+        };
+        if wire_name == &binding.name || !args.contains_key(wire_name) {
+            return Ok(None);
+        }
+        // A wire name may already belong to a different public argument.
+        if properties.is_some_and(|properties| properties.get(wire_name).is_some())
+            || self.body_fields.contains(wire_name)
+            || self.params.iter().any(|other| &other.name == wire_name)
+        {
+            return Ok(None);
+        }
+        if args.contains_key(&binding.name) {
+            return Err(ProxyError::Validation(format!(
+                "conflicting arguments `{}` and `{}`; provide one spelling",
+                binding.name, wire_name
+            )));
+        }
+        Ok(Some(wire_name))
+    }
+
+    pub(crate) fn normalize_query_aliases(
+        &self,
+        args: &mut Value,
+        input_schema: &Value,
+    ) -> Result<(), ProxyError> {
+        let Some(args) = args.as_object_mut() else {
+            return Ok(());
+        };
+        let properties = input_schema.get("properties");
+        for binding in &self.params {
+            if let Some(value) = self
+                .legacy_query_key(binding, args, properties)?
+                .and_then(|wire_name| args.remove(wire_name))
+            {
+                args.insert(binding.name.clone(), value);
+            }
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -111,35 +163,20 @@ impl RestProxyExecutor {
         let ExecutionKindRest(operation) = &tool.execution else {
             return Err(ProxyError::Other("expected REST execution".to_string()));
         };
-        let request_operation = operation.media.as_ref().map(|media| {
-            let mut operation = operation.clone();
-            operation.path_template = media.path_template.clone();
-            operation
-        });
-        let request_operation = request_operation.as_ref().unwrap_or(operation);
-        let mut url_args = args.clone();
-        for param in &request_operation.params {
-            if matches!(param.location, ParamLocation::Query)
-                && tool.input_schema["properties"][&param.name]["x-mcp-query-explode"] == false
-            {
-                if let Some(Value::Array(items)) = args.get(&param.name) {
-                    url_args[&param.name] = Value::String(
-                        items
-                            .iter()
-                            .map(value_to_string)
-                            .collect::<Result<Vec<_>, _>>()?
-                            .join(","),
-                    );
-                }
-            }
-        }
-        let mut url = reqwest::Url::parse(&build_url(
+        let path_template = operation
+            .media
+            .as_ref()
+            .map_or(operation.path_template.as_str(), |media| {
+                media.path_template.as_str()
+            });
+        let mut url = request_url(
             &self.base_url,
-            request_operation,
-            &url_args,
+            path_template,
+            operation,
+            args,
             self.auth.as_ref(),
-        )?)
-        .map_err(|error| ProxyError::Config(format!("invalid media URL: {error}")))?;
+            tool.input_schema.get("properties"),
+        )?;
         if operation.media.is_some() {
             url.query_pairs_mut().append_pair("uploadType", "media");
         }
@@ -601,10 +638,33 @@ pub fn build_url(
     args: &Value,
     auth: &dyn AuthProvider,
 ) -> Result<String, ProxyError> {
-    let path = substitute_path(&operation.path_template, args)?;
+    request_url(
+        base_url,
+        &operation.path_template,
+        operation,
+        args,
+        auth,
+        None,
+    )
+    .map(|url| url.to_string())
+}
+
+fn request_url(
+    base_url: &str,
+    path_template: &str,
+    operation: &RestOperation,
+    args: &Value,
+    auth: &dyn AuthProvider,
+    properties: Option<&Value>,
+) -> Result<reqwest::Url, ProxyError> {
+    let path = substitute_path(path_template, args)?;
     let mut url = resolve_operation_url(base_url, &path)?;
-    apply_query_parameters(&mut url, operation, args, auth)?;
-    Ok(url.to_string())
+    if let Some((param, secret)) = auth.api_key_query() {
+        append_query_pair(&mut url, &param, &secret);
+    }
+    append_bound_query_parameters(&mut url, operation, args, properties)?;
+    canonicalize_empty_query(&mut url);
+    Ok(url)
 }
 
 fn resolve_operation_url(base_url: &str, path: &str) -> Result<reqwest::Url, ProxyError> {
@@ -627,45 +687,48 @@ fn is_absolute_operation_url(path: &str) -> bool {
     path.starts_with("https://") || path.starts_with("http://")
 }
 
-fn apply_query_parameters(
-    url: &mut reqwest::Url,
-    operation: &RestOperation,
-    args: &Value,
-    auth: &dyn AuthProvider,
-) -> Result<(), ProxyError> {
-    if let Some((param, secret)) = auth.api_key_query() {
-        append_query_pair(url, &param, &secret);
-    }
-    append_bound_query_parameters(url, operation, args)?;
-    canonicalize_empty_query(url);
-    Ok(())
-}
-
 fn append_bound_query_parameters(
     url: &mut reqwest::Url,
     operation: &RestOperation,
     args: &Value,
+    properties: Option<&Value>,
 ) -> Result<(), ProxyError> {
     let Some(obj) = args.as_object() else {
         return Ok(());
     };
     for binding in &operation.params {
-        if binding.location != ParamLocation::Query {
-            continue;
-        }
-        let Some(value) = obj.get(&binding.name) else {
+        let wire_name = match &binding.location {
+            ParamLocation::Query => &binding.name,
+            ParamLocation::QueryAlias(wire_name) => wire_name,
+            _ => continue,
+        };
+        let argument_name = operation
+            .legacy_query_key(binding, obj, properties)?
+            .unwrap_or(&binding.name);
+        let Some(value) = obj.get(argument_name) else {
             continue;
         };
-        // Array query params expand to repeated pairs (?id=1&id=2), the
-        // OpenAPI `form`/explode default; scalars append a single pair.
         match value {
+            Value::Array(items)
+                if properties.is_some_and(|properties| {
+                    properties[&binding.name]["x-mcp-query-explode"] == false
+                }) =>
+            {
+                let joined = items
+                    .iter()
+                    .map(value_to_string)
+                    .collect::<Result<Vec<_>, _>>()?
+                    .join(",");
+                append_query_pair(url, wire_name, &joined);
+            }
+            // The OpenAPI form/explode default uses repeated pairs.
             Value::Array(items) => {
                 for item in items {
-                    append_query_pair(url, &binding.name, &value_to_string(item)?);
+                    append_query_pair(url, wire_name, &value_to_string(item)?);
                 }
             }
             _ => {
-                append_query_pair(url, &binding.name, &value_to_string(value)?);
+                append_query_pair(url, wire_name, &value_to_string(value)?);
             }
         }
     }
@@ -1004,6 +1067,41 @@ mod tests {
     fn plain_path_value_rejects_dot_segments() {
         let err = substitute_path("/pets/{id}", &json!({"id": ".."})).unwrap_err();
         assert!(err.to_string().contains("dot segment"));
+    }
+
+    #[test]
+    fn url_supports_legacy_and_same_name_query_aliases() {
+        let mut operation = RestOperation {
+            method: "GET".into(),
+            path_template: "/report".into(),
+            params: vec![ParamBinding {
+                name: "filters".into(),
+                location: ParamLocation::QueryAlias("filters[]".into()),
+            }],
+            body_fields: vec![],
+            content_type: None,
+            raw_body: false,
+            media: None,
+        };
+        let auth =
+            auth_provider_from_config(&AuthConfig::None, reqwest::Client::new(), false).unwrap();
+        let build = |operation: &RestOperation, arguments| {
+            build_url("https://example.test", operation, &arguments, auth.as_ref())
+        };
+        assert_eq!(
+            build(&operation, json!({"filters[]": ["a", "b"]})).unwrap(),
+            "https://example.test/report?filters%5B%5D=a&filters%5B%5D=b"
+        );
+        assert!(build(&operation, json!({"filters": ["a"], "filters[]": ["b"]})).is_err());
+        operation.params[0].location = ParamLocation::QueryAlias("filters".into());
+        let mut arguments = json!({"filters": ["a"]});
+        operation
+            .normalize_query_aliases(&mut arguments, &json!({"type": "object"}))
+            .unwrap();
+        assert_eq!(
+            build(&operation, arguments).unwrap(),
+            "https://example.test/report?filters=a"
+        );
     }
 
     #[test]

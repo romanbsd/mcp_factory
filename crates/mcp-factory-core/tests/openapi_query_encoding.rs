@@ -1,7 +1,8 @@
 mod common;
 
 use mcp_factory_core::{
-    ExecutionKind, McpProxyServer, ParamBinding, ParamLocation, RestOperation, ToolSpec,
+    ExecutionKind, McpProxyServer, OperationDescriptor, ParamBinding, ParamLocation, RestOperation,
+    ToolSpec,
 };
 use serde_json::{json, Value};
 use wiremock::matchers::{body_json, method, path};
@@ -58,6 +59,88 @@ fn server(api: &MockServer, method: &str) -> McpProxyServer {
         .unwrap()
         .build()
         .unwrap()
+}
+
+fn aliased_apps_tool() -> ToolSpec {
+    let mut tool = apps_tool("GET");
+    let bindings = [
+        ParamBinding {
+            name: "fields".into(),
+            location: ParamLocation::QueryAlias("fields[apps]".into()),
+        },
+        ParamBinding {
+            name: "tags".into(),
+            location: ParamLocation::QueryAlias("tags[]".into()),
+        },
+    ];
+    let ExecutionKind::Rest(operation) = &mut tool.execution else {
+        unreachable!();
+    };
+    operation.params = bindings.to_vec();
+    tool.input_schema = json!({
+        "type": "object",
+        "properties": {
+            "fields": {"type": "array", "items": {"type": "string"}, "x-mcp-query-explode": false},
+            "tags": {"type": "array", "items": {"type": "string"}}
+        },
+        "required": ["fields", "tags"],
+        "additionalProperties": false
+    });
+    tool
+}
+
+#[tokio::test]
+async fn query_aliases_preserve_wire_encoding_and_accept_legacy_arguments() {
+    let api = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/v1/apps"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({})))
+        .expect(2)
+        .mount(&api)
+        .await;
+    let server = McpProxyServer::builder(common::proxy_config(&api.uri()))
+        .operation_catalog(&[OperationDescriptor {
+            name: "apps",
+            build: aliased_apps_tool,
+        }])
+        .unwrap()
+        .build()
+        .unwrap();
+    server
+        .invoke_tool(
+            "apps",
+            json!({"fields": ["name", "value"], "tags": ["a+b", "x/y"]}),
+        )
+        .await
+        .unwrap();
+    let legacy = json!({"fields[apps]": ["name", "value"], "tags[]": ["a+b", "x/y"]});
+    server.invoke_tool("apps", legacy.clone()).await.unwrap();
+
+    let mut conflict = legacy.clone();
+    conflict["tags"] = json!(["new"]);
+    let error = server.invoke_tool("apps", conflict).await.unwrap_err();
+    assert!(error.to_string().contains("conflicting arguments"));
+
+    let mut invalid = legacy;
+    invalid["fields[apps]"] = json!("name,value");
+    assert!(server.invoke_tool("apps", invalid).await.is_err());
+
+    let properties = server.tool_metadata()[0].input_schema["properties"]
+        .as_object()
+        .unwrap();
+    assert!(properties.contains_key("fields"));
+    assert!(properties.contains_key("tags"));
+    assert!(!properties.contains_key("fields[apps]"));
+    assert!(!properties.contains_key("tags[]"));
+
+    let requests = api.received_requests().await.unwrap();
+    assert_eq!(requests.len(), 2);
+    for request in requests {
+        assert_eq!(
+            request.url.query().unwrap(),
+            "fields%5Bapps%5D=name%2Cvalue&tags%5B%5D=a%2Bb&tags%5B%5D=x%2Fy"
+        );
+    }
 }
 
 #[tokio::test]

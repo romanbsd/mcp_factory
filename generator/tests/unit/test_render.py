@@ -169,3 +169,49 @@ paths:
     assert props["fields[apps]"]["type"] == "array"
     assert props["fields[apps]"]["x-mcp-query-explode"] is False
     assert "x-mcp-query-explode" not in props["tags"]
+
+
+def test_openapi_query_alias_preserves_wire_name(tmp_path: Path) -> None:
+    from mcp_gen.openapi.parser import parse_openapi
+
+    source = tmp_path / "query.yaml"
+    document = """openapi: 3.0.3
+info: {title: Query aliases, version: '1'}
+paths:
+  /reports:
+    get:
+      parameters:
+        - name: fields[]
+          in: query
+          x-mcp-argument-name: fields
+          required: true
+          schema: {type: array, items: {type: string}}
+      responses:
+        '200': {description: OK}
+"""
+    source.write_text(document)
+    result = parse_openapi(source)
+    tool = result.tools[0]
+    assert tool.input_schema["required"] == ["fields"]
+    assert tool.input_schema["properties"] == {
+        "fields": {"type": "array", "items": {"type": "string"}},
+    }
+    render_crate(
+        result,
+        output_dir=tmp_path,
+        crate_name="reports",
+        base_url="https://example.test",
+        core_path="../core",
+        transport="stdio",
+    )
+    generated = (tmp_path / "src/tools.rs").read_text()
+    assert 'name: "fields".to_string()' in generated
+    assert 'ParamLocation::QueryAlias("fields[]".to_string())' in generated
+
+    conflicting_source = tmp_path / "conflicting-query.yaml"
+    conflicting_source.write_text(document.replace("      responses:", """        - name: fields
+          in: query
+          schema: {type: string}
+      responses:"""))
+    with pytest.raises(ValueError, match="conflicts with another argument"):
+        parse_openapi(conflicting_source)

@@ -35,6 +35,7 @@ def unique_name(name: str, seen: set[str]) -> str:
 class ParamBinding:
     name: str
     location: Literal["path", "query", "header"]
+    wire_name: str | None = None
 
 
 @dataclass

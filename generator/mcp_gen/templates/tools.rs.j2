@@ -41,7 +41,7 @@ fn build_operation_{{ loop.index0 }}() -> ToolSpec {
 {% for param in tool.rest.params %}
                     ParamBinding {
                         name: {{ param.name | rust_string }}.to_string(),
-                        location: ParamLocation::{% if param.location == "path" %}Path{% elif param.location == "query" %}Query{% else %}Header{% endif %},
+                        location: ParamLocation::{% if param.wire_name is not none %}QueryAlias({{ param.wire_name | rust_string }}.to_string()){% elif param.location == "path" %}Path{% elif param.location == "query" %}Query{% else %}Header{% endif %},
                     },
 {% endfor %}
                 ],

@@ -387,11 +387,15 @@ Environment variables:
 | `MCP_FACTORY_PROFILES` | Comma-separated tool profiles to expose for servers generated with `--tool-config`; `all` exposes every profile, unknown names are a startup error (config: `profiles`) |
 | `ASC_KEY_ID`, `ASC_ISSUER_ID`, `ASC_PRIVATE_KEY_PATH` | App Store Connect API key; when all three are set and no `[auth]` is configured, requests carry an ES256 JWT renewed before its 20-minute limit (App Store server adapter: `[auth] type = "external"`, `provider = "app_store_connect"`; custom environment names go in `[auth.options]`) |
 
-Generated crates also ship a `config.toml` template. At runtime, configuration
-is loaded in this order: `MCP_FACTORY_CONFIG`, `config.toml` in the current
-directory, `config.toml` beside the executable, then generated defaults.
-Environment overrides are applied last.
-Omitting `[auth]` selects `auto`, which permits credential environment defaults.
+Generated crates ship a `config.toml` template. At runtime, the server uses
+the file named by `MCP_FACTORY_CONFIG`, or looks for `config.toml` in the
+current directory and then beside the executable. The selected file overrides
+generated defaults. Environment overrides are applied last.
+When `[auth]` selects the same type and provider as the generated default,
+omitted fields inherit their defaults. A different type, external provider,
+or OAuth endpoint or client ID replaces the auth section.
+Omitting `[auth]` uses the generated auth default, normally `auto`, which
+permits credential environment defaults.
 An explicit `[auth] type = "none"` disables authentication and these defaults.
 
 `--base-url` is optional at generation time when the OpenAPI schema declares a
