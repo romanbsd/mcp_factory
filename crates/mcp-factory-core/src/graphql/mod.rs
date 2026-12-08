@@ -56,6 +56,15 @@ impl GraphQLProxyExecutor {
         let ExecutionKind::GraphQL(operation) = &tool.execution else {
             return Err(ProxyError::Other("expected GraphQL execution".to_string()));
         };
+        self.execute_operation(operation, args).await
+    }
+
+    /// Execute a GraphQL operation independently of MCP tool metadata.
+    pub async fn execute_operation(
+        &self,
+        operation: &GraphQLOperation,
+        args: Value,
+    ) -> Result<ToolResult, ProxyError> {
         let variables = build_variables(operation, &args)?;
         let payload = json!({
             "query": operation.document,
@@ -79,13 +88,7 @@ impl GraphQLProxyExecutor {
                 "upstream returned {status}: {text}"
             )));
         }
-        let formatted = format_graphql_response(&text)?;
-        // Hand the `data` object back as structuredContent for direct field
-        // access, keeping the pretty text for humans.
-        let structured = serde_json::from_str::<Value>(&text)
-            .ok()
-            .and_then(|v| v.get("data").filter(|d| !d.is_null()).cloned());
-        Ok(ToolResult::text(formatted).with_structured(structured))
+        parse_graphql_response(&text)
     }
 }
 
@@ -103,24 +106,39 @@ pub fn build_variables(operation: &GraphQLOperation, args: &Value) -> Result<Val
 }
 
 pub fn format_graphql_response(text: &str) -> Result<String, ProxyError> {
-    let parsed: Value = serde_json::from_str(text)
+    parse_graphql_response(text).map(ToolResult::into_text)
+}
+
+fn parse_graphql_response(text: &str) -> Result<ToolResult, ProxyError> {
+    #[derive(Serialize)]
+    struct PartialResponse<'a> {
+        data: &'a Value,
+        errors: &'a Value,
+    }
+
+    let mut parsed: Value = serde_json::from_str(text)
         .map_err(|e| ProxyError::Other(format!("invalid GraphQL JSON response: {e}")))?;
+    let data = parsed
+        .as_object_mut()
+        .and_then(|object| object.remove("data"))
+        .filter(|data| !data.is_null());
 
     // GraphQL allows partial success: `data` and `errors` can both be present.
     let errors = parsed
         .get("errors")
         .filter(|e| e.as_array().is_some_and(|arr| !arr.is_empty()));
-    let data = parsed.get("data").filter(|d| !d.is_null());
-
-    let pretty = |v: &Value| serde_json::to_string_pretty(v).unwrap_or_else(|_| v.to_string());
-    match (data, errors) {
-        // Partial success: return the data but keep the errors visible so the
-        // caller knows the result is incomplete.
-        (Some(data), Some(errors)) => Ok(pretty(&json!({"data": data, "errors": errors}))),
-        (Some(data), None) => Ok(pretty(data)),
-        (None, Some(errors)) => Err(ProxyError::Other(format!("GraphQL errors: {errors}"))),
-        (None, None) => Ok(text.to_string()),
+    let formatted = match (data.as_ref(), errors) {
+        // Keep field errors visible in the text while exposing the available data.
+        (Some(data), Some(errors)) => {
+            serde_json::to_string_pretty(&PartialResponse { data, errors })
+        }
+        (Some(data), None) => serde_json::to_string_pretty(data),
+        (None, Some(errors)) => return Err(ProxyError::Other(format!("GraphQL errors: {errors}"))),
+        (None, None) => return Ok(ToolResult::text(text)),
     }
+    .map_err(|e| ProxyError::Other(format!("could not format GraphQL response: {e}")))?;
+
+    Ok(ToolResult::text(formatted).with_structured(data))
 }
 
 #[cfg(test)]
@@ -129,7 +147,7 @@ mod tests {
     use crate::auth::auth_provider_from_config;
     use crate::config::AuthConfig;
     use serde_json::json;
-    use wiremock::matchers::method;
+    use wiremock::matchers::{body_json, method};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     #[test]
@@ -169,6 +187,43 @@ mod tests {
         let formatted = format_graphql_response(text).unwrap();
         assert!(formatted.contains("alice"));
         assert!(formatted.contains("nickname failed"));
+    }
+
+    #[tokio::test]
+    async fn execute_operation_returns_partial_data_and_errors() {
+        let mock_server = MockServer::start().await;
+        let document = "query ($id: ID!) { user(id: $id) { name nickname } }";
+        let data = json!({"user": {"name": "alice", "nickname": null}});
+        let response = json!({
+            "data": data,
+            "errors": [{"message": "nickname failed"}],
+        });
+        Mock::given(method("POST"))
+            .and(body_json(
+                json!({"query": document, "variables": {"id": "1"}}),
+            ))
+            .respond_with(ResponseTemplate::new(200).set_body_json(&response))
+            .expect(1)
+            .mount(&mock_server)
+            .await;
+
+        let client = reqwest::Client::new();
+        let auth = auth_provider_from_config(&AuthConfig::None, client.clone(), false).unwrap();
+        let executor = GraphQLProxyExecutor::new(client, mock_server.uri(), auth);
+        let operation = GraphQLOperation {
+            document: document.into(),
+            variable_bindings: vec!["id".into()],
+        };
+
+        let result = executor
+            .execute_operation(&operation, json!({"id": "1", "ignored": true}))
+            .await
+            .unwrap();
+        assert_eq!(result.structured, Some(data));
+        assert_eq!(
+            serde_json::from_str::<Value>(&result.into_text()).unwrap(),
+            response
+        );
     }
 
     #[tokio::test]
