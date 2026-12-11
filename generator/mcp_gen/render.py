@@ -129,6 +129,18 @@ def render_crate(
 
     context["extensions_configure_config"] = bool(re.search(r"pub\s+fn\s+configure_config\s*\(", extension_path.read_text(encoding="utf-8")))
 
+    context["extensions_have_prompts"] = bool(
+        re.search(r"pub\s+fn\s+build_prompts\s*\(", extension_path.read_text(encoding="utf-8"))
+    )
+
+    context["extensions_have_contextual_tools"] = bool(
+        re.search(r"pub\s+fn\s+build_contextual_tools\s*\(", extension_path.read_text(encoding="utf-8"))
+    )
+
+    context["extensions_have_resource_provider"] = bool(
+        re.search(r"pub\s+fn\s+build_resource_provider\s*\(", extension_path.read_text(encoding="utf-8"))
+    )
+
     templates = {
         "Cargo.toml.j2": output_dir / "Cargo.toml",
         "main.rs.j2": output_dir / "src" / "main.rs",

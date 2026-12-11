@@ -3,6 +3,7 @@
 pub mod auth;
 pub mod config;
 pub mod custom;
+pub mod prompts;
 pub mod error;
 pub mod graphql;
 pub mod operations;
@@ -17,7 +18,11 @@ pub use async_trait::async_trait;
 pub use auth::{oauth_logout, oauth_status, run_oauth_login, AuthProvider};
 pub use chrono;
 pub use config::{AuthConfig, ProxyConfig, TransportMode};
-pub use custom::{CustomToolHandler, CustomToolSpec, OperationInvoker, ReadOnlyToolInvoker};
+pub use custom::{
+    confirmation_schema, ContextualToolHandler, ContextualToolSpec, CustomToolHandler,
+    CustomToolSpec, ElicitationOutcome, OperationInvoker, ReadOnlyToolInvoker, ToolContext,
+};
+pub use prompts::{PromptArgumentSpec, PromptHandler, PromptSpec};
 pub use error::ProxyError;
 pub use graphql::{GraphQLOperation, GraphQLProxyExecutor};
 pub use operations::OperationDescriptor;

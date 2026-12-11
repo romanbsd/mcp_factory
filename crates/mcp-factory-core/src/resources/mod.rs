@@ -75,3 +75,105 @@ mod tests {
         );
     }
 }
+
+// --------------------------------------------------------------------------- //
+// dynamic providers
+// --------------------------------------------------------------------------- //
+
+use async_trait::async_trait;
+use rmcp::service::{Peer, RoleServer};
+
+/// One concrete resource the provider can serve right now.
+#[derive(Debug, Clone)]
+pub struct ResourceEntry {
+    pub uri: String,
+    pub name: String,
+    pub description: String,
+    pub mime_type: String,
+}
+
+/// An RFC 6570 template for a family of resource URIs.
+#[derive(Debug, Clone)]
+pub struct ResourceTemplateEntry {
+    pub uri_template: String,
+    pub name: String,
+    pub title: Option<String>,
+    pub description: String,
+    pub mime_type: String,
+}
+
+/// Resource payload returned by a provider.
+pub enum ResourceBody {
+    Text(String),
+    Blob(Vec<u8>),
+}
+
+pub struct ResourceContent {
+    pub body: ResourceBody,
+    pub mime_type: String,
+}
+
+impl ResourceContent {
+    pub fn text(text: impl Into<String>, mime_type: impl Into<String>) -> Self {
+        Self {
+            body: ResourceBody::Text(text.into()),
+            mime_type: mime_type.into(),
+        }
+    }
+}
+
+/// Handle a provider can keep to announce resource changes.
+#[derive(Clone)]
+pub struct ResourceNotifier {
+    peer: Peer<RoleServer>,
+}
+
+impl ResourceNotifier {
+    pub(crate) fn new(peer: Peer<RoleServer>) -> Self {
+        Self { peer }
+    }
+
+    pub async fn updated(&self, uri: impl Into<String>) -> Result<(), ProxyError> {
+        self.peer
+            .notify_resource_updated(rmcp::model::ResourceUpdatedNotificationParam::new(uri))
+            .await
+            .map_err(|error| ProxyError::Transport(format!("resource update notification: {error}")))
+    }
+
+    pub async fn list_changed(&self) -> Result<(), ProxyError> {
+        self.peer
+            .notify_resource_list_changed()
+            .await
+            .map_err(|error| ProxyError::Transport(format!("resource list notification: {error}")))
+    }
+}
+
+/// Provider-neutral dynamic resource surface.
+#[async_trait]
+pub trait ResourceProvider: Send + Sync {
+    fn resources(&self) -> Vec<ResourceEntry> {
+        Vec::new()
+    }
+
+    fn templates(&self) -> Vec<ResourceTemplateEntry> {
+        Vec::new()
+    }
+
+    async fn read(&self, uri: &str) -> Result<Option<ResourceContent>, ProxyError>;
+
+    fn supports_subscriptions(&self) -> bool {
+        false
+    }
+
+    async fn subscribe(&self, uri: &str, notifier: ResourceNotifier) -> Result<(), ProxyError> {
+        let _ = (uri, notifier);
+        Err(ProxyError::Validation(
+            "this provider does not support resource subscriptions".into(),
+        ))
+    }
+
+    async fn unsubscribe(&self, uri: &str) -> Result<(), ProxyError> {
+        let _ = uri;
+        Ok(())
+    }
+}

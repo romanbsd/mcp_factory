@@ -40,12 +40,21 @@ async fn main() -> anyhow::Result<()> {
     }
 
     let custom_tools = extensions::build_custom_tools({% if extensions_take_config %}&config{% endif %});
+{% if extensions_have_contextual_tools %}
+    let contextual_tools = extensions::build_contextual_tools({% if extensions_take_config %}&config{% endif %});
+{% endif %}
     let {% if extensions_have_resources %}mut {% endif %}resources = resources::build_resources();
 {% if extensions_have_resources %}
     resources.extend(extensions::build_resources());
 {% endif %}
 {% if extensions_have_auth %}
     let auth = extensions::build_auth_provider(&config)?;
+{% endif %}
+{% if extensions_have_prompts %}
+    let prompts = extensions::build_prompts({% if extensions_take_config %}&config{% endif %});
+{% endif %}
+{% if extensions_have_resource_provider %}
+    let resource_provider = extensions::build_resource_provider({% if extensions_take_config %}&config{% endif %});
 {% endif %}
     let server = McpProxyServer::builder(config)
 {% if extensions_have_auth %}
@@ -56,10 +65,22 @@ async fn main() -> anyhow::Result<()> {
 {% endif %}
         .operation_catalog(tools::operation_catalog())?
         .custom_tools(&custom_tools)?
+{% if extensions_have_contextual_tools %}
+        .contextual_tools(&contextual_tools)?
+{% endif %}
+{% if extensions_have_prompts %}
+        .prompts(&prompts)?
+{% endif %}
+{% if extensions_have_resource_provider %}
+        .resource_provider(resource_provider)
+{% endif %}
         .resources(&resources)?
         .build()?;
 
     drop(custom_tools);
+{% if extensions_have_contextual_tools %}
+    drop(contextual_tools);
+{% endif %}
     drop(resources);
     server.run().await?;
     Ok(())
