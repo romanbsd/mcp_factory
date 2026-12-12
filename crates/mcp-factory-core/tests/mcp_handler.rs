@@ -2,6 +2,7 @@ mod common;
 
 use std::sync::Arc;
 
+use mcp_factory_core::completions::{CompletionProvider, CompletionReference, CompletionRequest};
 use mcp_factory_core::prompts::{
     user_message, PromptArgumentSpec, PromptHandler, PromptMessage, PromptSpec,
 };
@@ -702,4 +703,57 @@ fn provider_resources_do_not_duplicate_static_uris() {
     let entries = server.resource_entries();
     assert_eq!(entries.len(), 1);
     assert_eq!(entries[0].name, "static");
+}
+
+struct FixedCompletions;
+
+#[async_trait]
+impl CompletionProvider for FixedCompletions {
+    async fn complete(&self, request: &CompletionRequest) -> Result<Vec<String>, ProxyError> {
+        assert_eq!(request.argument, "note_id");
+        let mut values = vec!["a".to_string(), "a".to_string(), String::new()];
+        values.extend((0..150).map(|index| format!("value-{index}")));
+        Ok(values)
+    }
+}
+
+#[tokio::test]
+async fn completion_results_are_deduped_and_capped() {
+    let server = McpProxyServer::builder(ProxyConfig::default())
+        .completion_provider(Arc::new(FixedCompletions))
+        .build()
+        .unwrap();
+    assert!(server.capabilities().completions.is_some());
+
+    let values = server
+        .complete_arguments(
+            CompletionReference::Prompt { name: "p".into() },
+            "note_id",
+            "",
+            Default::default(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(values.len(), 100);
+    assert_eq!(values[0], "a");
+    assert!(!values.iter().any(|value| value.is_empty()));
+    assert_eq!(values.iter().filter(|value| *value == "a").count(), 1);
+}
+
+#[tokio::test]
+async fn completion_capability_is_absent_without_a_provider() {
+    let server = McpProxyServer::builder(ProxyConfig::default())
+        .build()
+        .unwrap();
+    assert!(server.capabilities().completions.is_none());
+    assert!(server
+        .complete_arguments(
+            CompletionReference::Prompt { name: "p".into() },
+            "note_id",
+            "",
+            Default::default(),
+        )
+        .await
+        .unwrap()
+        .is_empty());
 }
