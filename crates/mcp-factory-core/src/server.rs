@@ -645,9 +645,13 @@ impl ServerHandler for McpProxyServer {
         if !self.inner.prompts.is_empty() {
             capabilities.prompts = Some(PromptsCapability::default());
         }
-        if self.inner.resource_provider.is_some() {
+        if let Some(provider) = &self.inner.resource_provider {
             if let Some(resources) = capabilities.resources.as_mut() {
-                resources.subscribe = Some(true);
+                if provider.supports_subscriptions() {
+                    resources.subscribe = Some(true);
+                }
+                // The provider list is computed per request, so it can change.
+                resources.list_changed = Some(true);
             }
         }
         let mut info = ServerConfig::new(capabilities);

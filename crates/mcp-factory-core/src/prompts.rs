@@ -113,6 +113,18 @@ impl PromptRegistry {
                     prompt.name
                 )));
             }
+            let mut names = std::collections::HashSet::new();
+            if let Some(duplicate) = prompt
+                .arguments
+                .iter()
+                .map(|argument| argument.name.as_str())
+                .find(|name| !names.insert(*name))
+            {
+                return Err(ProxyError::Config(format!(
+                    "prompt {} declares argument {duplicate:?} more than once",
+                    prompt.name
+                )));
+            }
             self.prompts.insert(prompt.name.clone(), prompt);
         }
         Ok(())
@@ -176,7 +188,11 @@ impl PromptRegistry {
             }
             let present = object
                 .and_then(|object| object.get(&argument.name))
-                .map(|value| !value.is_null())
+                .map(|value| match value {
+                    Value::Null => false,
+                    Value::String(text) => !text.trim().is_empty(),
+                    _ => true,
+                })
                 .unwrap_or(false);
             if !present {
                 return Err(ProxyError::Validation(format!(

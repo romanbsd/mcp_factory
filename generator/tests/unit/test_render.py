@@ -215,3 +215,51 @@ paths:
       responses:"""))
     with pytest.raises(ValueError, match="conflicts with another argument"):
         parse_openapi(conflicting_source)
+
+
+@pytest.mark.parametrize(
+    ("signature", "call"),
+    [
+        ("pub fn build_prompts() -> Vec<PromptSpec>", "build_prompts();"),
+        (
+            "pub fn build_prompts(cfg: &mcp_factory_core::ProxyConfig) -> Vec<PromptSpec>",
+            "build_prompts(&config);",
+        ),
+    ],
+)
+def test_prompt_hook_call_shape_follows_its_own_signature(
+    tmp_path: Path, signature: str, call: str
+) -> None:
+    output = tmp_path / "server"
+    output.joinpath("src").mkdir(parents=True)
+    (output / "src" / "extensions.rs").write_text(
+        f"{signature} {{\n    Vec::new()\n}}\n", encoding="utf-8"
+    )
+
+    main = _render_empty(output)
+
+    assert f"    let prompts = extensions::{call}\n" in main
+    assert ".prompts(&prompts)?" in main
+    assert "    drop(prompts);" in main
+
+
+def test_contextual_and_provider_hooks_are_wired(tmp_path: Path) -> None:
+    output = tmp_path / "server"
+    output.joinpath("src").mkdir(parents=True)
+    (output / "src" / "extensions.rs").write_text(
+        "\n".join(
+            [
+                "pub fn build_contextual_tools(cfg: &mcp_factory_core::ProxyConfig) -> Vec<ContextualToolSpec> { Vec::new() }",
+                "pub fn build_resource_provider(cfg: &mcp_factory_core::ProxyConfig)"
+                " -> std::sync::Arc<dyn mcp_factory_core::resources::ResourceProvider> { unimplemented!() }",
+            ]
+        ),
+        encoding="utf-8",
+    )
+
+    main = _render_empty(output)
+
+    assert "extensions::build_contextual_tools(&config);" in main
+    assert "extensions::build_resource_provider(&config);" in main
+    assert ".contextual_tools(&contextual_tools)?" in main
+    assert ".resource_provider(resource_provider)" in main

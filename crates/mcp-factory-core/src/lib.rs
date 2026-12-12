@@ -15,6 +15,7 @@ pub mod transfers;
 pub mod transport;
 
 pub use async_trait::async_trait;
+pub use tokio_util;
 pub use auth::{oauth_logout, oauth_status, run_oauth_login, AuthProvider};
 pub use chrono;
 pub use config::{AuthConfig, ProxyConfig, TransportMode};
@@ -26,7 +27,10 @@ pub use prompts::{PromptArgumentSpec, PromptHandler, PromptSpec};
 pub use error::ProxyError;
 pub use graphql::{GraphQLOperation, GraphQLProxyExecutor};
 pub use operations::OperationDescriptor;
-pub use resources::ResourceSpec;
+pub use resources::{
+    ResourceBody, ResourceContent, ResourceEntry, ResourceNotifier, ResourceProvider,
+    ResourceSpec, ResourceTemplateEntry,
+};
 pub use rmcp::model::ResourceContents;
 pub use rest::{
     resolve_media_file, MediaUploadOperation, ParamBinding, ParamLocation, RestOperation,

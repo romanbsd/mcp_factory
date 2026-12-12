@@ -1,5 +1,7 @@
 use std::collections::HashMap;
 
+use async_trait::async_trait;
+use rmcp::service::{Peer, RoleServer};
 use serde::{Deserialize, Serialize};
 
 use crate::error::ProxyError;
@@ -53,35 +55,9 @@ impl ResourceRegistry {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn reads_registered_resource() {
-        let mut registry = ResourceRegistry::new();
-        registry
-            .register(ResourceSpec {
-                uri: "schema://openapi".to_string(),
-                name: "openapi".to_string(),
-                description: "schema".to_string(),
-                mime_type: "application/yaml".to_string(),
-                content: "openapi: 3.0.0",
-            })
-            .unwrap();
-        assert_eq!(
-            registry.get("schema://openapi").unwrap().content,
-            "openapi: 3.0.0"
-        );
-    }
-}
-
 // --------------------------------------------------------------------------- //
 // dynamic providers
 // --------------------------------------------------------------------------- //
-
-use async_trait::async_trait;
-use rmcp::service::{Peer, RoleServer};
 
 /// One concrete resource the provider can serve right now.
 #[derive(Debug, Clone)]
@@ -161,6 +137,16 @@ pub trait ResourceProvider: Send + Sync {
 
     async fn read(&self, uri: &str) -> Result<Option<ResourceContent>, ProxyError>;
 
+    /// Whether this provider implements [`ResourceProvider::subscribe`].
+    ///
+    /// The server advertises `resources.subscribe` only when this is true, so a
+    /// provider that serves dynamic reads does not have to implement
+    /// subscriptions. Override both together: advertising the capability while
+    /// leaving the default `subscribe` makes every subscription attempt fail.
+    fn supports_subscriptions(&self) -> bool {
+        false
+    }
+
     /// Called once per client subscription. A provider that stores the notifier
     /// can push updates for that URI.
     ///
@@ -179,5 +165,28 @@ pub trait ResourceProvider: Send + Sync {
     async fn unsubscribe(&self, uri: &str) -> Result<(), ProxyError> {
         let _ = uri;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_registered_resource() {
+        let mut registry = ResourceRegistry::new();
+        registry
+            .register(ResourceSpec {
+                uri: "schema://openapi".to_string(),
+                name: "openapi".to_string(),
+                description: "schema".to_string(),
+                mime_type: "application/yaml".to_string(),
+                content: "openapi: 3.0.0",
+            })
+            .unwrap();
+        assert_eq!(
+            registry.get("schema://openapi").unwrap().content,
+            "openapi: 3.0.0"
+        );
     }
 }

@@ -5,7 +5,7 @@ use async_trait::async_trait;
 use rmcp::model::{
     ElicitRequestParams, ElicitationAction, ElicitationSchema, ElicitationSchemaBuilder,
 };
-use rmcp::service::{RequestContext, RoleServer};
+use rmcp::service::{ElicitationMode, RequestContext, RoleServer};
 use serde_json::Value;
 
 use crate::error::ProxyError;
@@ -113,8 +113,12 @@ impl ToolContext {
         self.request.ct.clone()
     }
 
+    /// True only when the client accepts the form mode this crate sends.
     pub fn supports_elicitation(&self) -> bool {
-        !self.request.peer.supported_elicitation_modes().is_empty()
+        self.request
+            .peer
+            .supported_elicitation_modes()
+            .contains(&ElicitationMode::Form)
     }
 
     /// Ask the user to confirm or fill a form described by `schema`.
@@ -157,12 +161,12 @@ impl ToolContext {
 }
 
 /// One-field confirmation schema: `{"confirm": true}`.
-pub fn confirmation_schema() -> ElicitationSchema {
+pub fn confirmation_schema() -> Result<ElicitationSchema, ProxyError> {
     ElicitationSchemaBuilder::new()
         .required_bool("confirm")
         .title("Confirm")
         .build()
-        .expect("confirmation schema is valid")
+        .map_err(|error| ProxyError::Config(format!("invalid confirmation schema: {error}")))
 }
 
 /// Async implementation for a handwritten MCP tool that needs request context.
