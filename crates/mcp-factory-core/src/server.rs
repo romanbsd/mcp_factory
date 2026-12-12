@@ -212,6 +212,83 @@ impl McpProxyServer {
         Err(ProxyError::ToolNotFound(name.to_string()))
     }
 
+
+    /// Declared resource templates, if a provider is registered.
+    pub fn resource_templates(&self) -> Vec<ResourceTemplate> {
+        self.inner
+            .resource_provider
+            .as_ref()
+            .map(|provider| {
+                provider
+                    .templates()
+                    .into_iter()
+                    .map(|entry| {
+                        let mut template = ResourceTemplate::new(entry.uri_template, entry.name)
+                            .with_description(entry.description)
+                            .with_mime_type(entry.mime_type);
+                        if let Some(title) = entry.title {
+                            template = template.with_title(title);
+                        }
+                        template
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// Read a resource: a static spec first, then the registered provider.
+    pub async fn read_resource_content_any(
+        &self,
+        uri: &str,
+    ) -> Result<ResourceContents, ProxyError> {
+        match self.read_resource_content(uri) {
+            Ok(content) => {
+                let mime = self
+                    .inner
+                    .resources
+                    .get(uri)
+                    .map(|resource| resource.mime_type.as_str())
+                    .unwrap_or("application/json");
+                return Ok(ResourceContents::text(content, uri).with_mime_type(mime));
+            }
+            Err(ProxyError::ResourceNotFound(_)) => {}
+            Err(error) => return Err(error),
+        }
+        let Some(provider) = &self.inner.resource_provider else {
+            return Err(ProxyError::ResourceNotFound(uri.to_string()));
+        };
+        let Some(content) = provider.read(uri).await? else {
+            return Err(ProxyError::ResourceNotFound(uri.to_string()));
+        };
+        let ResourceContent { body, mime_type } = content;
+        Ok(match body {
+            crate::resources::ResourceBody::Text(text) => {
+                ResourceContents::text(text, uri).with_mime_type(mime_type)
+            }
+            crate::resources::ResourceBody::Blob(bytes) => {
+                use base64::Engine;
+                let encoded = base64::engine::general_purpose::STANDARD.encode(bytes);
+                ResourceContents::blob(encoded, uri).with_mime_type(mime_type)
+            }
+        })
+    }
+
+    /// Prompt descriptors for `prompts/list`.
+    pub fn prompt_metadata(&self) -> Vec<rmcp::model::Prompt> {
+        self.inner.prompts.metadata()
+    }
+
+    /// Render one prompt, validating its arguments first.
+    pub async fn render_prompt(
+        &self,
+        name: &str,
+        arguments: Value,
+    ) -> Result<GetPromptResult, ProxyError> {
+        let prompt = self.inner.prompts.resolve(name, &arguments)?;
+        let messages = prompt.handler.render(arguments).await?;
+        Ok(GetPromptResult::new(messages))
+    }
+
     pub fn read_resource_content(&self, uri: &str) -> Result<String, ProxyError> {
         if let Some(name) = uri.strip_prefix("schema://operation/") {
             let operation = self
@@ -568,13 +645,7 @@ impl ServerHandler for McpProxyServer {
         if !self.inner.prompts.is_empty() {
             capabilities.prompts = Some(PromptsCapability::default());
         }
-        if self
-            .inner
-            .resource_provider
-            .as_ref()
-            .map(|provider| provider.supports_subscriptions())
-            .unwrap_or(false)
-        {
+        if self.inner.resource_provider.is_some() {
             if let Some(resources) = capabilities.resources.as_mut() {
                 resources.subscribe = Some(true);
             }
@@ -634,7 +705,7 @@ impl ServerHandler for McpProxyServer {
         _context: RequestContext<RoleServer>,
     ) -> Result<ListPromptsResult, McpError> {
         Ok(ListPromptsResult {
-            prompts: self.inner.prompts.metadata(),
+            prompts: self.prompt_metadata(),
             ..Default::default()
         })
     }
@@ -648,21 +719,11 @@ impl ServerHandler for McpProxyServer {
             .arguments
             .map(Value::Object)
             .unwrap_or_else(|| Value::Object(Default::default()));
-        self.inner
-            .prompts
-            .validate(&request.name, &arguments)
-            .map_err(McpError::from)?;
         let prompt = self
-            .inner
-            .prompts
-            .get(&request.name)
-            .ok_or_else(|| McpError::invalid_params("prompt not found", None))?;
-        let messages = prompt
-            .handler
-            .render(arguments)
+            .render_prompt(&request.name, arguments)
             .await
             .map_err(McpError::from)?;
-        Ok(GetPromptResult::new(messages).into())
+        Ok(prompt.into())
     }
 
     async fn list_resources(
@@ -698,28 +759,8 @@ impl ServerHandler for McpProxyServer {
         _request: Option<PaginatedRequestParams>,
         _context: RequestContext<RoleServer>,
     ) -> Result<ListResourceTemplatesResult, McpError> {
-        let templates = self
-            .inner
-            .resource_provider
-            .as_ref()
-            .map(|provider| {
-                provider
-                    .templates()
-                    .into_iter()
-                    .map(|entry| {
-                        let mut template = ResourceTemplate::new(entry.uri_template, entry.name)
-                            .with_description(entry.description)
-                            .with_mime_type(entry.mime_type);
-                        if let Some(title) = entry.title {
-                            template = template.with_title(title);
-                        }
-                        template
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
         Ok(ListResourceTemplatesResult {
-            resource_templates: templates,
+            resource_templates: self.resource_templates(),
             ..Default::default()
         })
     }
@@ -729,40 +770,10 @@ impl ServerHandler for McpProxyServer {
         request: ReadResourceRequestParams,
         _context: RequestContext<RoleServer>,
     ) -> Result<ReadResourceResponse, McpError> {
-        match self.read_resource_content(&request.uri) {
-            Ok(content) => {
-                let mime = self
-                    .inner
-                    .resources
-                    .get(&request.uri)
-                    .map(|r| r.mime_type.as_str())
-                    .unwrap_or("application/json");
-                return Ok(ReadResourceResult::new(vec![
-                    ResourceContents::text(content, &request.uri).with_mime_type(mime)
-                ])
-                .into());
-            }
-            Err(ProxyError::ResourceNotFound(_)) => {}
-            Err(error) => return Err(error.into()),
-        }
-
-        let Some(provider) = &self.inner.resource_provider else {
-            return Err(ProxyError::ResourceNotFound(request.uri).into());
-        };
-        let Some(content) = provider.read(&request.uri).await? else {
-            return Err(ProxyError::ResourceNotFound(request.uri).into());
-        };
-        let ResourceContent { body, mime_type } = content;
-        let contents = match body {
-            crate::resources::ResourceBody::Text(text) => {
-                ResourceContents::text(text, &request.uri).with_mime_type(mime_type)
-            }
-            crate::resources::ResourceBody::Blob(bytes) => {
-                use base64::Engine;
-                let encoded = base64::engine::general_purpose::STANDARD.encode(bytes);
-                ResourceContents::blob(encoded, &request.uri).with_mime_type(mime_type)
-            }
-        };
+        let contents = self
+            .read_resource_content_any(&request.uri)
+            .await
+            .map_err(McpError::from)?;
         Ok(ReadResourceResult::new(vec![contents]).into())
     }
 
@@ -772,7 +783,11 @@ impl ServerHandler for McpProxyServer {
         context: RequestContext<RoleServer>,
     ) -> Result<(), McpError> {
         let Some(provider) = &self.inner.resource_provider else {
-            return Err(ProxyError::ResourceNotFound(request.uri).into());
+            return Err(ProxyError::Validation(format!(
+                "resource subscriptions are not supported: {}",
+                request.uri
+            ))
+            .into());
         };
         provider
             .subscribe(&request.uri, ResourceNotifier::new(context.peer.clone()))

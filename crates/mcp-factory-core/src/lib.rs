@@ -27,6 +27,7 @@ pub use error::ProxyError;
 pub use graphql::{GraphQLOperation, GraphQLProxyExecutor};
 pub use operations::OperationDescriptor;
 pub use resources::ResourceSpec;
+pub use rmcp::model::ResourceContents;
 pub use rest::{
     resolve_media_file, MediaUploadOperation, ParamBinding, ParamLocation, RestOperation,
     RestProxyExecutor,

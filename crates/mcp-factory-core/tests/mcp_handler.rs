@@ -2,9 +2,16 @@ mod common;
 
 use std::sync::Arc;
 
+use mcp_factory_core::prompts::{
+    user_message, PromptArgumentSpec, PromptHandler, PromptMessage, PromptSpec,
+};
+use mcp_factory_core::resources::{
+    ResourceContent, ResourceEntry, ResourceProvider, ResourceTemplateEntry,
+};
 use mcp_factory_core::{
-    async_trait, AuthConfig, CustomToolHandler, CustomToolSpec, McpProxyServer, ProxyConfig,
-    ProxyError, ReadOnlyToolInvoker, ToolHints, ToolResult,
+    async_trait, AuthConfig, ContextualToolHandler, ContextualToolSpec, CustomToolHandler,
+    CustomToolSpec, McpProxyServer, ProxyConfig, ProxyError, ReadOnlyToolInvoker, ToolContext,
+    ToolHints, ToolResult,
 };
 use serde_json::json;
 use wiremock::matchers::{header, method, path};
@@ -444,4 +451,173 @@ async fn mutation_failure_remains_one_attempt() {
         .await
         .is_err());
     assert_eq!(remote.received_requests().await.unwrap().len(), 1);
+}
+
+
+struct TestProvider;
+
+#[async_trait]
+impl ResourceProvider for TestProvider {
+    fn resources(&self) -> Vec<ResourceEntry> {
+        vec![ResourceEntry {
+            uri: "test://text".into(),
+            name: "Text".into(),
+            description: "text".into(),
+            mime_type: "text/plain".into(),
+        }]
+    }
+
+    fn templates(&self) -> Vec<ResourceTemplateEntry> {
+        vec![ResourceTemplateEntry {
+            uri_template: "test://item/{id}".into(),
+            name: "Item".into(),
+            title: None,
+            description: "one item".into(),
+            mime_type: "application/json".into(),
+        }]
+    }
+
+    async fn read(&self, uri: &str) -> Result<Option<ResourceContent>, ProxyError> {
+        Ok(match uri {
+            "test://text" => Some(ResourceContent::text("hello", "text/plain")),
+            "test://blob" => Some(ResourceContent {
+                body: mcp_factory_core::resources::ResourceBody::Blob(vec![0, 1, 2, 255]),
+                mime_type: "application/octet-stream".into(),
+            }),
+            _ => None,
+        })
+    }
+}
+
+#[tokio::test]
+async fn provider_resources_are_read_and_templated() {
+    let server = McpProxyServer::builder(ProxyConfig::default())
+        .resource_provider(Arc::new(TestProvider))
+        .build()
+        .unwrap();
+
+    let text = server.read_resource_content_any("test://text").await.unwrap();
+    match text {
+        mcp_factory_core::ResourceContents::TextResourceContents { text, .. } => {
+            assert_eq!(text, "hello")
+        }
+        other => panic!("expected text resource, got {other:?}"),
+    }
+
+    let blob = server.read_resource_content_any("test://blob").await.unwrap();
+    use base64::Engine;
+    match blob {
+        mcp_factory_core::ResourceContents::BlobResourceContents { blob, .. } => {
+            let decoded = base64::engine::general_purpose::STANDARD
+                .decode(blob)
+                .unwrap();
+            assert_eq!(decoded, vec![0, 1, 2, 255]);
+        }
+        other => panic!("expected blob resource, got {other:?}"),
+    }
+
+    let templates = server.resource_templates();
+    assert_eq!(templates.len(), 1);
+    assert_eq!(templates[0].uri_template, "test://item/{id}");
+
+    assert!(matches!(
+        server.read_resource_content_any("test://missing").await,
+        Err(ProxyError::ResourceNotFound(_))
+    ));
+}
+
+struct EchoPrompt;
+
+#[async_trait]
+impl PromptHandler for EchoPrompt {
+    async fn render(&self, arguments: serde_json::Value) -> Result<Vec<PromptMessage>, ProxyError> {
+        Ok(vec![user_message(arguments["text"].as_str().unwrap_or("").to_string())])
+    }
+}
+
+#[tokio::test]
+async fn prompts_require_declared_arguments() {
+    let prompt = PromptSpec::new("echo", "echo", Arc::new(EchoPrompt))
+        .with_arguments(vec![PromptArgumentSpec::new("text").required()]);
+    let server = McpProxyServer::builder(ProxyConfig::default())
+        .prompts(&[prompt])
+        .unwrap()
+        .build()
+        .unwrap();
+
+    assert_eq!(server.prompt_metadata()[0].name, "echo");
+    let rendered = server
+        .render_prompt("echo", json!({"text": "hi"}))
+        .await
+        .unwrap();
+    assert_eq!(rendered.messages.len(), 1);
+    assert!(server.render_prompt("echo", json!({})).await.is_err());
+    assert!(server
+        .render_prompt("missing", json!({"text": "hi"}))
+        .await
+        .is_err());
+}
+
+struct NoopContextual;
+
+#[async_trait]
+impl ContextualToolHandler for NoopContextual {
+    async fn call(
+        &self,
+        _context: &ToolContext,
+        _invoker: &dyn ReadOnlyToolInvoker,
+        _arguments: serde_json::Value,
+    ) -> Result<ToolResult, ProxyError> {
+        Ok(ToolResult::text("ok"))
+    }
+}
+
+struct NoopPlain;
+
+#[async_trait]
+impl CustomToolHandler for NoopPlain {
+    async fn call(
+        &self,
+        _invoker: &dyn ReadOnlyToolInvoker,
+        _arguments: serde_json::Value,
+    ) -> Result<ToolResult, ProxyError> {
+        Ok(ToolResult::text("ok"))
+    }
+}
+
+fn contextual_spec() -> ContextualToolSpec {
+    ContextualToolSpec {
+        name: "shared".into(),
+        description: "c".into(),
+        input_schema: json!({"type": "object"}),
+        hints: ToolHints::default(),
+        handler: Arc::new(NoopContextual),
+    }
+}
+
+fn plain_spec() -> CustomToolSpec {
+    CustomToolSpec {
+        name: "shared".into(),
+        description: "c".into(),
+        input_schema: json!({"type": "object"}),
+        hints: ToolHints::default(),
+        handler: Arc::new(NoopPlain),
+    }
+}
+
+#[test]
+fn duplicate_names_across_tool_kinds_are_rejected_in_both_orders() {
+    let contextual_first =
+        McpProxyServer::builder(ProxyConfig::default()).contextual_tools(&[contextual_spec()]);
+    assert!(contextual_first
+        .unwrap()
+        .custom_tools(&[plain_spec()])
+        .is_err());
+
+    let plain_first =
+        McpProxyServer::builder(ProxyConfig::default()).custom_tools(&[plain_spec()]);
+    assert!(plain_first
+        .unwrap()
+        .contextual_tools(&[contextual_spec()])
+        .is_err());
 }

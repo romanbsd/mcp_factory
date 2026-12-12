@@ -141,6 +141,24 @@ def render_crate(
         re.search(r"pub\s+fn\s+build_resource_provider\s*\(", extension_path.read_text(encoding="utf-8"))
     )
 
+    # Each hook has its own signature; do not infer their call shape from
+    # build_custom_tools, which is unrelated to them.
+    extension_source = extension_path.read_text(encoding="utf-8")
+
+    def takes_config(function: str) -> bool:
+        return bool(
+            re.search(
+                rf"pub\s+fn\s+{function}\s*\(\s*_?config\s*:",
+                extension_source,
+            )
+        )
+
+    context["extensions_prompts_take_config"] = takes_config("build_prompts")
+    context["extensions_contextual_take_config"] = takes_config("build_contextual_tools")
+    context["extensions_resource_provider_take_config"] = takes_config(
+        "build_resource_provider"
+    )
+
     templates = {
         "Cargo.toml.j2": output_dir / "Cargo.toml",
         "main.rs.j2": output_dir / "src" / "main.rs",

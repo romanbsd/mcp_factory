@@ -161,10 +161,12 @@ pub trait ResourceProvider: Send + Sync {
 
     async fn read(&self, uri: &str) -> Result<Option<ResourceContent>, ProxyError>;
 
-    fn supports_subscriptions(&self) -> bool {
-        false
-    }
-
+    /// Called once per client subscription. A provider that stores the notifier
+    /// can push updates for that URI.
+    ///
+    /// `unsubscribe` currently receives only the URI: the runtime does not expose
+    /// a stable session identity, so a multi-client deployment must keep its own
+    /// per-session bookkeeping if two clients may subscribe to the same URI.
     async fn subscribe(&self, uri: &str, notifier: ResourceNotifier) -> Result<(), ProxyError> {
         let _ = (uri, notifier);
         Err(ProxyError::Validation(
@@ -172,6 +174,8 @@ pub trait ResourceProvider: Send + Sync {
         ))
     }
 
+    /// Stop delivering updates for `uri`. See [`ResourceProvider::subscribe`]
+    /// for the session-identity limitation.
     async fn unsubscribe(&self, uri: &str) -> Result<(), ProxyError> {
         let _ = uri;
         Ok(())

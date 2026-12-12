@@ -73,11 +73,14 @@ pub struct CustomToolSpec {
 #[derive(Debug, Clone, PartialEq)]
 pub enum ElicitationOutcome {
     /// The client accepted and returned data matching the requested schema.
+    /// `Value::Null` means the client accepted without sending content.
     Accepted(Value),
     /// The user declined; the operation should stop without treating it as an error.
     Declined,
     /// The user cancelled the whole operation.
     Cancelled,
+    /// The client did not declare the elicitation capability.
+    Unsupported,
 }
 
 /// Per-call context handed to [`ContextualToolHandler`].
@@ -116,18 +119,16 @@ impl ToolContext {
 
     /// Ask the user to confirm or fill a form described by `schema`.
     ///
-    /// Returns `Unsupported` when the client did not declare elicitation, so a
-    /// caller can keep a documented explicit-parameter fallback instead of
-    /// failing.
+    /// Returns [`ElicitationOutcome::Unsupported`] when the client did not
+    /// declare elicitation, so a caller can keep a documented
+    /// explicit-parameter fallback instead of failing.
     pub async fn elicit(
         &self,
         message: impl Into<String>,
         schema: ElicitationSchema,
     ) -> Result<ElicitationOutcome, ProxyError> {
         if !self.supports_elicitation() {
-            return Err(ProxyError::Validation(
-                "this client does not support elicitation".into(),
-            ));
+            return Ok(ElicitationOutcome::Unsupported);
         }
         let result = self
             .request
@@ -141,7 +142,7 @@ impl ToolContext {
             .map_err(|error| ProxyError::Other(format!("elicitation failed: {error}")))?;
         let outcome = match result.action {
             ElicitationAction::Accept => {
-                ElicitationOutcome::Accepted(result.content.unwrap_or(Value::Bool(true)))
+                ElicitationOutcome::Accepted(result.content.unwrap_or(Value::Null))
             }
             ElicitationAction::Decline => ElicitationOutcome::Declined,
             ElicitationAction::Cancel => ElicitationOutcome::Cancelled,
@@ -185,6 +186,29 @@ pub struct ContextualToolSpec {
     pub handler: Arc<dyn ContextualToolHandler>,
 }
 
+/// Compile the input schema and validate the declared output schema once, so a
+/// registration-time mistake fails before any tool is listed.
+fn compile_validator(
+    name: &str,
+    input_schema: &Value,
+    hints: &ToolHints,
+) -> Result<jsonschema::Validator, ProxyError> {
+    let validator = jsonschema::validator_for(input_schema).map_err(|error| {
+        ProxyError::Validation(format!("invalid schema for tool {name}: {error}"))
+    })?;
+    if let Some(output_schema) = &hints.output_schema {
+        if !output_schema.is_object() {
+            return Err(ProxyError::Validation(format!(
+                "invalid output schema for tool {name}: output_schema must be an object"
+            )));
+        }
+        jsonschema::validator_for(output_schema).map_err(|error| {
+            ProxyError::Validation(format!("invalid output schema for tool {name}: {error}"))
+        })?;
+    }
+    Ok(validator)
+}
+
 #[derive(Default)]
 pub(crate) struct CustomToolRegistry {
     tools: HashMap<String, CustomToolSpec>,
@@ -194,29 +218,10 @@ pub(crate) struct CustomToolRegistry {
 
 impl CustomToolRegistry {
     pub(crate) fn register(&mut self, tool: CustomToolSpec) -> Result<(), ProxyError> {
-        if self.tools.contains_key(&tool.name) {
+        if self.contains(&tool.name) {
             return Err(ProxyError::DuplicateTool(tool.name.clone()));
         }
-        let validator = jsonschema::validator_for(&tool.input_schema).map_err(|error| {
-            ProxyError::Validation(format!("invalid schema for tool {}: {error}", tool.name))
-        })?;
-        // Validate a declared output schema the same way as the input schema so a
-        // non-object or malformed output_schema fails registration, not later
-        // during list_tools discovery.
-        if let Some(output_schema) = &tool.hints.output_schema {
-            if !output_schema.is_object() {
-                return Err(ProxyError::Validation(format!(
-                    "invalid output schema for tool {}: output_schema must be an object",
-                    tool.name
-                )));
-            }
-            jsonschema::validator_for(output_schema).map_err(|error| {
-                ProxyError::Validation(format!(
-                    "invalid output schema for tool {}: {error}",
-                    tool.name
-                ))
-            })?;
-        }
+        let validator = compile_validator(&tool.name, &tool.input_schema, &tool.hints)?;
         self.validators.insert(tool.name.clone(), validator);
         self.tools.insert(tool.name.clone(), tool);
         Ok(())
@@ -243,26 +248,10 @@ impl CustomToolRegistry {
     }
 
     pub(crate) fn register_contextual(&mut self, tool: ContextualToolSpec) -> Result<(), ProxyError> {
-        if self.tools.contains_key(&tool.name) || self.contextual.contains_key(&tool.name) {
+        if self.contains(&tool.name) {
             return Err(ProxyError::DuplicateTool(tool.name.clone()));
         }
-        let validator = jsonschema::validator_for(&tool.input_schema).map_err(|error| {
-            ProxyError::Validation(format!("invalid schema for tool {}: {error}", tool.name))
-        })?;
-        if let Some(output_schema) = &tool.hints.output_schema {
-            if !output_schema.is_object() {
-                return Err(ProxyError::Validation(format!(
-                    "invalid output schema for tool {}: output_schema must be an object",
-                    tool.name
-                )));
-            }
-            jsonschema::validator_for(output_schema).map_err(|error| {
-                ProxyError::Validation(format!(
-                    "invalid output schema for tool {}: {error}",
-                    tool.name
-                ))
-            })?;
-        }
+        let validator = compile_validator(&tool.name, &tool.input_schema, &tool.hints)?;
         self.validators.insert(tool.name.clone(), validator);
         self.contextual.insert(tool.name.clone(), tool);
         Ok(())

@@ -102,7 +102,10 @@ impl PromptRegistry {
     ) -> Result<(), ProxyError> {
         for prompt in prompts {
             if self.prompts.contains_key(&prompt.name) {
-                return Err(ProxyError::DuplicateTool(prompt.name));
+                return Err(ProxyError::Config(format!(
+                    "duplicate prompt name: {}",
+                    prompt.name
+                )));
             }
             if prompt.arguments.iter().any(|argument| argument.name.trim().is_empty()) {
                 return Err(ProxyError::Config(format!(
@@ -157,8 +160,12 @@ impl PromptRegistry {
         self.prompts.is_empty()
     }
 
-    /// Check required arguments and reject names the prompt does not declare.
-    pub(crate) fn validate(&self, name: &str, arguments: &Value) -> Result<(), ProxyError> {
+    /// Resolve a prompt and check its arguments in one step.
+    pub(crate) fn resolve<'a>(
+        &'a self,
+        name: &str,
+        arguments: &Value,
+    ) -> Result<&'a PromptSpec, ProxyError> {
         let Some(spec) = self.get(name) else {
             return Err(ProxyError::Validation(format!("prompt not found: {name}")));
         };
@@ -187,7 +194,7 @@ impl PromptRegistry {
                 }
             }
         }
-        Ok(())
+        Ok(spec)
     }
 }
 
@@ -213,14 +220,14 @@ mod tests {
     fn required_arguments_are_enforced() {
         let mut registry = PromptRegistry::default();
         registry.register_many([spec()]).unwrap();
-        assert!(registry.validate("echo", &serde_json::json!({})).is_err());
+        assert!(registry.resolve("echo", &serde_json::json!({})).is_err());
         assert!(registry
-            .validate("echo", &serde_json::json!({"text": "hi"}))
+            .resolve("echo", &serde_json::json!({"text": "hi"}))
             .is_ok());
         assert!(registry
-            .validate("echo", &serde_json::json!({"text": "hi", "other": 1}))
+            .resolve("echo", &serde_json::json!({"text": "hi", "other": 1}))
             .is_err());
-        assert!(registry.validate("missing", &serde_json::json!({})).is_err());
+        assert!(registry.resolve("missing", &serde_json::json!({})).is_err());
     }
 
     #[test]
