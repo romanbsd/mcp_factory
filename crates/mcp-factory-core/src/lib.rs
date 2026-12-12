@@ -3,10 +3,10 @@
 pub mod auth;
 pub mod config;
 pub mod custom;
-pub mod prompts;
 pub mod error;
 pub mod graphql;
 pub mod operations;
+pub mod prompts;
 pub mod resources;
 pub mod rest;
 pub mod server;
@@ -15,7 +15,6 @@ pub mod transfers;
 pub mod transport;
 
 pub use async_trait::async_trait;
-pub use tokio_util;
 pub use auth::{oauth_logout, oauth_status, run_oauth_login, AuthProvider};
 pub use chrono;
 pub use config::{AuthConfig, ProxyConfig, TransportMode};
@@ -23,24 +22,21 @@ pub use custom::{
     confirmation_schema, ContextualToolHandler, ContextualToolSpec, CustomToolHandler,
     CustomToolSpec, ElicitationOutcome, OperationInvoker, ReadOnlyToolInvoker, ToolContext,
 };
-pub use prompts::{
-    user_message, PromptArgumentSpec, PromptHandler, PromptMessage, PromptSpec,
-};
 pub use error::ProxyError;
 pub use graphql::{GraphQLOperation, GraphQLProxyExecutor};
 pub use operations::OperationDescriptor;
+pub use prompts::{user_message, PromptArgumentSpec, PromptHandler, PromptMessage, PromptSpec};
 pub use resources::{
-    ResourceBody, ResourcePayload, ResourceEntry, ResourceNotifier, ResourceProvider,
-    ResourceSpec, ResourceTemplateEntry,
-};
-pub use rmcp::model::{
-    ElicitationSchema, ElicitationSchemaBuilder, ResourceContents,
+    ResourceBody, ResourceEntry, ResourceNotifier, ResourcePayload, ResourceProvider, ResourceSpec,
+    ResourceTemplateEntry,
 };
 pub use rest::{
     resolve_media_file, MediaUploadOperation, ParamBinding, ParamLocation, RestOperation,
     RestProxyExecutor,
 };
+pub use rmcp::model::{ElicitationSchema, ElicitationSchemaBuilder, ResourceContents};
 pub use server::McpProxyServer;
+pub use tokio_util;
 pub use tools::{ExecutionKind, ToolBody, ToolHints, ToolRegistry, ToolResult, ToolSpec};
 pub use transfers::{
     decoded_reader, read_error_prefix, shared_transfer_budget, ErrorPrefix, TransferLimits,

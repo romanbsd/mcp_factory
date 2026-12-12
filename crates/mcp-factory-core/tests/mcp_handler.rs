@@ -6,7 +6,7 @@ use mcp_factory_core::prompts::{
     user_message, PromptArgumentSpec, PromptHandler, PromptMessage, PromptSpec,
 };
 use mcp_factory_core::resources::{
-    ResourcePayload, ResourceEntry, ResourceProvider, ResourceTemplateEntry,
+    ResourceEntry, ResourcePayload, ResourceProvider, ResourceTemplateEntry,
 };
 use mcp_factory_core::{
     async_trait, AuthConfig, ContextualToolHandler, ContextualToolSpec, CustomToolHandler,
@@ -453,7 +453,6 @@ async fn mutation_failure_remains_one_attempt() {
     assert_eq!(remote.received_requests().await.unwrap().len(), 1);
 }
 
-
 struct TestProvider;
 
 #[async_trait]
@@ -496,7 +495,10 @@ async fn provider_resources_are_read_and_templated() {
         .build()
         .unwrap();
 
-    let text = server.read_resource_content_any("test://text").await.unwrap();
+    let text = server
+        .read_resource_content_any("test://text")
+        .await
+        .unwrap();
     match text {
         mcp_factory_core::ResourceContents::TextResourceContents { text, .. } => {
             assert_eq!(text, "hello")
@@ -504,7 +506,10 @@ async fn provider_resources_are_read_and_templated() {
         other => panic!("expected text resource, got {other:?}"),
     }
 
-    let blob = server.read_resource_content_any("test://blob").await.unwrap();
+    let blob = server
+        .read_resource_content_any("test://blob")
+        .await
+        .unwrap();
     use base64::Engine;
     match blob {
         mcp_factory_core::ResourceContents::BlobResourceContents { blob, .. } => {
@@ -531,7 +536,9 @@ struct EchoPrompt;
 #[async_trait]
 impl PromptHandler for EchoPrompt {
     async fn render(&self, arguments: serde_json::Value) -> Result<Vec<PromptMessage>, ProxyError> {
-        Ok(vec![user_message(arguments["text"].as_str().unwrap_or("").to_string())])
+        Ok(vec![user_message(
+            arguments["text"].as_str().unwrap_or("").to_string(),
+        )])
     }
 }
 
@@ -614,14 +621,12 @@ fn duplicate_names_across_tool_kinds_are_rejected_in_both_orders() {
         .custom_tools(&[plain_spec()])
         .is_err());
 
-    let plain_first =
-        McpProxyServer::builder(ProxyConfig::default()).custom_tools(&[plain_spec()]);
+    let plain_first = McpProxyServer::builder(ProxyConfig::default()).custom_tools(&[plain_spec()]);
     assert!(plain_first
         .unwrap()
         .contextual_tools(&[contextual_spec()])
         .is_err());
 }
-
 
 struct ToggleProvider {
     subscriptions: bool,

@@ -68,7 +68,6 @@ pub struct CustomToolSpec {
     pub handler: Arc<dyn CustomToolHandler>,
 }
 
-
 /// What a tool call may ask the client to do.
 #[derive(Debug, Clone, PartialEq)]
 pub enum ElicitationOutcome {
@@ -251,7 +250,10 @@ impl CustomToolRegistry {
         Ok(())
     }
 
-    pub(crate) fn register_contextual(&mut self, tool: ContextualToolSpec) -> Result<(), ProxyError> {
+    pub(crate) fn register_contextual(
+        &mut self,
+        tool: ContextualToolSpec,
+    ) -> Result<(), ProxyError> {
         if self.contains(&tool.name) {
             return Err(ProxyError::DuplicateTool(tool.name.clone()));
         }

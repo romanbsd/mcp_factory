@@ -102,9 +102,7 @@ impl PromptRegistry {
     ) -> Result<(), ProxyError> {
         for prompt in prompts {
             if prompt.name.trim().is_empty() {
-                return Err(ProxyError::Config(
-                    "prompt name must not be blank".into(),
-                ));
+                return Err(ProxyError::Config("prompt name must not be blank".into()));
             }
             if self.prompts.contains_key(&prompt.name) {
                 return Err(ProxyError::Config(format!(
@@ -112,7 +110,11 @@ impl PromptRegistry {
                     prompt.name
                 )));
             }
-            if prompt.arguments.iter().any(|argument| argument.name.trim().is_empty()) {
+            if prompt
+                .arguments
+                .iter()
+                .any(|argument| argument.name.trim().is_empty())
+            {
                 return Err(ProxyError::Config(format!(
                     "prompt {} declares an empty argument name",
                     prompt.name

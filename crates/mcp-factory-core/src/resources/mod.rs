@@ -113,7 +113,9 @@ impl ResourceNotifier {
         self.peer
             .notify_resource_updated(rmcp::model::ResourceUpdatedNotificationParam::new(uri))
             .await
-            .map_err(|error| ProxyError::Transport(format!("resource update notification: {error}")))
+            .map_err(|error| {
+                ProxyError::Transport(format!("resource update notification: {error}"))
+            })
     }
 
     pub async fn list_changed(&self) -> Result<(), ProxyError> {

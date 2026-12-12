@@ -5,10 +5,10 @@ use rmcp::handler::server::ServerHandler;
 use rmcp::model::{
     CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, GetPromptRequestParams,
     GetPromptResponse, GetPromptResult, ListPromptsResult, ListResourceTemplatesResult,
-    ListResourcesResult, ListToolsResult, MetaObject, PaginatedRequestParams,
-    PromptsCapability, ReadResourceRequestParams, ReadResourceResponse, ReadResourceResult,
-    Resource, ResourceContents, ResourceTemplate, ServerCapabilities, ServerConfig,
-    SubscribeRequestParams, Tool, ToolAnnotations, UnsubscribeRequestParams,
+    ListResourcesResult, ListToolsResult, MetaObject, PaginatedRequestParams, PromptsCapability,
+    ReadResourceRequestParams, ReadResourceResponse, ReadResourceResult, Resource,
+    ResourceContents, ResourceTemplate, ServerCapabilities, ServerConfig, SubscribeRequestParams,
+    Tool, ToolAnnotations, UnsubscribeRequestParams,
 };
 use rmcp::service::{NotificationContext, RequestContext, RoleServer};
 use rmcp::ErrorData as McpError;
@@ -23,7 +23,7 @@ use crate::graphql::GraphQLProxyExecutor;
 use crate::operations::{OperationDescriptor, OperationRegistry};
 use crate::prompts::{PromptRegistry, PromptSpec};
 use crate::resources::{
-    ResourcePayload, ResourceNotifier, ResourceProvider, ResourceRegistry, ResourceSpec,
+    ResourceNotifier, ResourcePayload, ResourceProvider, ResourceRegistry, ResourceSpec,
 };
 use crate::rest::RestProxyExecutor;
 use crate::tools::{ExecutionKind, ToolBody, ToolRegistry, ToolResult, ToolSpec};
@@ -211,7 +211,6 @@ impl McpProxyServer {
         }
         Err(ProxyError::ToolNotFound(name.to_string()))
     }
-
 
     /// Capabilities for this registration set. Only providers that declare
     /// support get the matching flags.
@@ -736,7 +735,6 @@ impl ServerHandler for McpProxyServer {
             Err(err) => Ok(CallToolResult::error(vec![ContentBlock::text(err.to_string())]).into()),
         }
     }
-
 
     async fn list_prompts(
         &self,
