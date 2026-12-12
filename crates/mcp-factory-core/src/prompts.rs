@@ -101,6 +101,11 @@ impl PromptRegistry {
         prompts: impl IntoIterator<Item = PromptSpec>,
     ) -> Result<(), ProxyError> {
         for prompt in prompts {
+            if prompt.name.trim().is_empty() {
+                return Err(ProxyError::Config(
+                    "prompt name must not be blank".into(),
+                ));
+            }
             if self.prompts.contains_key(&prompt.name) {
                 return Err(ProxyError::Config(format!(
                     "duplicate prompt name: {}",
@@ -244,6 +249,14 @@ mod tests {
             .resolve("echo", &serde_json::json!({"text": "hi", "other": 1}))
             .is_err());
         assert!(registry.resolve("missing", &serde_json::json!({})).is_err());
+    }
+
+    #[test]
+    fn blank_prompt_names_are_rejected() {
+        let mut registry = PromptRegistry::default();
+        let mut prompt = spec();
+        prompt.name = "  ".into();
+        assert!(registry.register_many([prompt]).is_err());
     }
 
     #[test]

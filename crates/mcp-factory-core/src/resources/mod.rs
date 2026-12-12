@@ -84,12 +84,12 @@ pub enum ResourceBody {
     Blob(Vec<u8>),
 }
 
-pub struct ResourceContent {
+pub struct ResourcePayload {
     pub body: ResourceBody,
     pub mime_type: String,
 }
 
-impl ResourceContent {
+impl ResourcePayload {
     pub fn text(text: impl Into<String>, mime_type: impl Into<String>) -> Self {
         Self {
             body: ResourceBody::Text(text.into()),
@@ -135,7 +135,12 @@ pub trait ResourceProvider: Send + Sync {
         Vec::new()
     }
 
-    async fn read(&self, uri: &str) -> Result<Option<ResourceContent>, ProxyError>;
+    async fn read(&self, uri: &str) -> Result<Option<ResourcePayload>, ProxyError>;
+
+    /// Called once when the MCP session initializes, with a notifier bound to
+    /// that session. Providers that need to announce list changes without a
+    /// subscription should keep it.
+    async fn initialized(&self, _notifier: ResourceNotifier) {}
 
     /// Whether this provider implements [`ResourceProvider::subscribe`].
     ///

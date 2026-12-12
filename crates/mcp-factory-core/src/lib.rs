@@ -23,15 +23,19 @@ pub use custom::{
     confirmation_schema, ContextualToolHandler, ContextualToolSpec, CustomToolHandler,
     CustomToolSpec, ElicitationOutcome, OperationInvoker, ReadOnlyToolInvoker, ToolContext,
 };
-pub use prompts::{PromptArgumentSpec, PromptHandler, PromptSpec};
+pub use prompts::{
+    user_message, PromptArgumentSpec, PromptHandler, PromptMessage, PromptSpec,
+};
 pub use error::ProxyError;
 pub use graphql::{GraphQLOperation, GraphQLProxyExecutor};
 pub use operations::OperationDescriptor;
 pub use resources::{
-    ResourceBody, ResourceContent, ResourceEntry, ResourceNotifier, ResourceProvider,
+    ResourceBody, ResourcePayload, ResourceEntry, ResourceNotifier, ResourceProvider,
     ResourceSpec, ResourceTemplateEntry,
 };
-pub use rmcp::model::ResourceContents;
+pub use rmcp::model::{
+    ElicitationSchema, ElicitationSchemaBuilder, ResourceContents,
+};
 pub use rest::{
     resolve_media_file, MediaUploadOperation, ParamBinding, ParamLocation, RestOperation,
     RestProxyExecutor,

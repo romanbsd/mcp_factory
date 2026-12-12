@@ -23,7 +23,7 @@ use crate::graphql::GraphQLProxyExecutor;
 use crate::operations::{OperationDescriptor, OperationRegistry};
 use crate::prompts::{PromptRegistry, PromptSpec};
 use crate::resources::{
-    ResourceContent, ResourceNotifier, ResourceProvider, ResourceRegistry, ResourceSpec,
+    ResourcePayload, ResourceNotifier, ResourceProvider, ResourceRegistry, ResourceSpec,
 };
 use crate::rest::RestProxyExecutor;
 use crate::tools::{ExecutionKind, ToolBody, ToolRegistry, ToolResult, ToolSpec};
@@ -213,6 +213,56 @@ impl McpProxyServer {
     }
 
 
+    /// Capabilities for this registration set. Only providers that declare
+    /// support get the matching flags.
+    pub fn capabilities(&self) -> ServerCapabilities {
+        let mut capabilities = ServerCapabilities::builder()
+            .enable_tools()
+            .enable_resources()
+            .build();
+        if !self.inner.prompts.is_empty() {
+            capabilities.prompts = Some(PromptsCapability::default());
+        }
+        if let Some(provider) = &self.inner.resource_provider {
+            if let Some(resources) = capabilities.resources.as_mut() {
+                if provider.supports_subscriptions() {
+                    resources.subscribe = Some(true);
+                }
+                // The provider list is computed per request, so it can change.
+                resources.list_changed = Some(true);
+            }
+        }
+        capabilities
+    }
+
+    /// Static specs plus provider entries, with static URIs winning a collision.
+    pub fn resource_entries(&self) -> Vec<Resource> {
+        let mut resources: Vec<Resource> = self
+            .inner
+            .resources
+            .iter()
+            .map(|resource| {
+                Resource::new(&resource.uri, &resource.name)
+                    .with_description(&resource.description)
+                    .with_mime_type(&resource.mime_type)
+            })
+            .collect();
+        if let Some(provider) = &self.inner.resource_provider {
+            resources.extend(
+                provider
+                    .resources()
+                    .into_iter()
+                    .filter(|entry| self.inner.resources.get(&entry.uri).is_none())
+                    .map(|entry| {
+                        Resource::new(entry.uri, entry.name)
+                            .with_description(entry.description)
+                            .with_mime_type(entry.mime_type)
+                    }),
+            );
+        }
+        resources
+    }
+
     /// Declared resource templates, if a provider is registered.
     pub fn resource_templates(&self) -> Vec<ResourceTemplate> {
         self.inner
@@ -260,7 +310,7 @@ impl McpProxyServer {
         let Some(content) = provider.read(uri).await? else {
             return Err(ProxyError::ResourceNotFound(uri.to_string()));
         };
-        let ResourceContent { body, mime_type } = content;
+        let ResourcePayload { body, mime_type } = content;
         Ok(match body {
             crate::resources::ResourceBody::Text(text) => {
                 ResourceContents::text(text, uri).with_mime_type(mime_type)
@@ -638,22 +688,7 @@ impl McpProxyServerBuilder {
 
 impl ServerHandler for McpProxyServer {
     fn get_info(&self) -> ServerConfig {
-        let mut capabilities = ServerCapabilities::builder()
-            .enable_tools()
-            .enable_resources()
-            .build();
-        if !self.inner.prompts.is_empty() {
-            capabilities.prompts = Some(PromptsCapability::default());
-        }
-        if let Some(provider) = &self.inner.resource_provider {
-            if let Some(resources) = capabilities.resources.as_mut() {
-                if provider.supports_subscriptions() {
-                    resources.subscribe = Some(true);
-                }
-                // The provider list is computed per request, so it can change.
-                resources.list_changed = Some(true);
-            }
-        }
+        let capabilities = self.capabilities();
         let mut info = ServerConfig::new(capabilities);
         if !self.inner.config.server_name.is_empty() {
             info.server_info.name = self.inner.config.server_name.clone();
@@ -735,25 +770,8 @@ impl ServerHandler for McpProxyServer {
         _request: Option<PaginatedRequestParams>,
         _context: RequestContext<RoleServer>,
     ) -> Result<ListResourcesResult, McpError> {
-        let mut resources: Vec<Resource> = self
-            .inner
-            .resources
-            .iter()
-            .map(|r| {
-                Resource::new(&r.uri, &r.name)
-                    .with_description(&r.description)
-                    .with_mime_type(&r.mime_type)
-            })
-            .collect();
-        if let Some(provider) = &self.inner.resource_provider {
-            resources.extend(provider.resources().into_iter().map(|entry| {
-                Resource::new(entry.uri, entry.name)
-                    .with_description(entry.description)
-                    .with_mime_type(entry.mime_type)
-            }));
-        }
         Ok(ListResourcesResult {
-            resources,
+            resources: self.resource_entries(),
             ..Default::default()
         })
     }
@@ -811,7 +829,12 @@ impl ServerHandler for McpProxyServer {
         Ok(())
     }
 
-    async fn on_initialized(&self, _context: NotificationContext<RoleServer>) {
+    async fn on_initialized(&self, context: NotificationContext<RoleServer>) {
+        if let Some(provider) = &self.inner.resource_provider {
+            provider
+                .initialized(ResourceNotifier::new(context.peer.clone()))
+                .await;
+        }
         tracing::info!(
             server = %self.inner.config.server_name,
             tools = self.tool_count(),

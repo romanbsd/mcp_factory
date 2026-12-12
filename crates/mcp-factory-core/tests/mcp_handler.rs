@@ -6,7 +6,7 @@ use mcp_factory_core::prompts::{
     user_message, PromptArgumentSpec, PromptHandler, PromptMessage, PromptSpec,
 };
 use mcp_factory_core::resources::{
-    ResourceContent, ResourceEntry, ResourceProvider, ResourceTemplateEntry,
+    ResourcePayload, ResourceEntry, ResourceProvider, ResourceTemplateEntry,
 };
 use mcp_factory_core::{
     async_trait, AuthConfig, ContextualToolHandler, ContextualToolSpec, CustomToolHandler,
@@ -477,10 +477,10 @@ impl ResourceProvider for TestProvider {
         }]
     }
 
-    async fn read(&self, uri: &str) -> Result<Option<ResourceContent>, ProxyError> {
+    async fn read(&self, uri: &str) -> Result<Option<ResourcePayload>, ProxyError> {
         Ok(match uri {
-            "test://text" => Some(ResourceContent::text("hello", "text/plain")),
-            "test://blob" => Some(ResourceContent {
+            "test://text" => Some(ResourcePayload::text("hello", "text/plain")),
+            "test://blob" => Some(ResourcePayload {
                 body: mcp_factory_core::resources::ResourceBody::Blob(vec![0, 1, 2, 255]),
                 mime_type: "application/octet-stream".into(),
             }),
@@ -620,4 +620,81 @@ fn duplicate_names_across_tool_kinds_are_rejected_in_both_orders() {
         .unwrap()
         .contextual_tools(&[contextual_spec()])
         .is_err());
+}
+
+
+struct ToggleProvider {
+    subscriptions: bool,
+}
+
+#[async_trait]
+impl ResourceProvider for ToggleProvider {
+    fn resources(&self) -> Vec<ResourceEntry> {
+        vec![ResourceEntry {
+            uri: "shared://resource".into(),
+            name: "provider copy".into(),
+            description: "collides with the static spec".into(),
+            mime_type: "text/plain".into(),
+        }]
+    }
+
+    async fn read(&self, _uri: &str) -> Result<Option<ResourcePayload>, ProxyError> {
+        Ok(None)
+    }
+
+    fn supports_subscriptions(&self) -> bool {
+        self.subscriptions
+    }
+}
+
+#[test]
+fn subscription_capability_follows_the_provider() {
+    let provider_with = McpProxyServer::builder(ProxyConfig::default())
+        .resource_provider(Arc::new(ToggleProvider {
+            subscriptions: true,
+        }))
+        .build()
+        .unwrap();
+    let resources = provider_with
+        .capabilities()
+        .resources
+        .expect("resources capability");
+    assert_eq!(resources.subscribe, Some(true));
+    assert_eq!(resources.list_changed, Some(true));
+
+    let provider_without = McpProxyServer::builder(ProxyConfig::default())
+        .resource_provider(Arc::new(ToggleProvider {
+            subscriptions: false,
+        }))
+        .build()
+        .unwrap();
+    let resources = provider_without
+        .capabilities()
+        .resources
+        .expect("resources capability");
+    assert_eq!(resources.subscribe, None);
+    assert_eq!(resources.list_changed, Some(true));
+}
+
+#[test]
+fn provider_resources_do_not_duplicate_static_uris() {
+    let static_spec = mcp_factory_core::ResourceSpec {
+        uri: "shared://resource".into(),
+        name: "static".into(),
+        description: "static".into(),
+        mime_type: "text/plain".into(),
+        content: "static",
+    };
+    let server = McpProxyServer::builder(ProxyConfig::default())
+        .resources(&[static_spec])
+        .unwrap()
+        .resource_provider(Arc::new(ToggleProvider {
+            subscriptions: false,
+        }))
+        .build()
+        .unwrap();
+
+    let entries = server.resource_entries();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].name, "static");
 }
