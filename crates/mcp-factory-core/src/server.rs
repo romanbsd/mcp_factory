@@ -3,17 +3,19 @@ use std::sync::Arc;
 
 use rmcp::handler::server::ServerHandler;
 use rmcp::model::{
-    CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, GetPromptRequestParams,
-    GetPromptResponse, GetPromptResult, ListPromptsResult, ListResourceTemplatesResult,
-    ListResourcesResult, ListToolsResult, MetaObject, PaginatedRequestParams, PromptsCapability,
-    ReadResourceRequestParams, ReadResourceResponse, ReadResourceResult, Resource,
-    ResourceContents, ResourceTemplate, ServerCapabilities, ServerConfig, SubscribeRequestParams,
-    Tool, ToolAnnotations, UnsubscribeRequestParams,
+    CallToolRequestParams, CallToolResponse, CallToolResult, CompleteRequestParams, CompleteResult,
+    CompletionInfo, ContentBlock, GetPromptRequestParams, GetPromptResponse, GetPromptResult,
+    JsonObject, ListPromptsResult, ListResourceTemplatesResult, ListResourcesResult,
+    ListToolsResult, MetaObject, PaginatedRequestParams, PromptsCapability,
+    ReadResourceRequestParams, ReadResourceResponse, ReadResourceResult,
+    Reference as CompletionRef, Resource, ResourceContents, ResourceTemplate, ServerCapabilities,
+    ServerConfig, SubscribeRequestParams, Tool, ToolAnnotations, UnsubscribeRequestParams,
 };
 use rmcp::service::{NotificationContext, RequestContext, RoleServer};
 use rmcp::ErrorData as McpError;
 use serde_json::Value;
 
+use crate::completions::{CompletionProvider, CompletionReference, CompletionRequest};
 use crate::config::ProxyConfig;
 use crate::custom::{
     ContextualToolSpec, CustomToolRegistry, CustomToolSpec, OperationInvoker, ToolContext,
@@ -43,6 +45,7 @@ struct McpProxyServerInner {
     prompts: PromptRegistry,
     resources: ResourceRegistry,
     resource_provider: Option<Arc<dyn ResourceProvider>>,
+    completion_provider: Option<Arc<dyn CompletionProvider>>,
     rest: RestProxyExecutor,
     graphql: GraphQLProxyExecutor,
     exposed_operations: HashSet<String>,
@@ -58,6 +61,7 @@ pub struct McpProxyServerBuilder {
     prompts: PromptRegistry,
     resources: ResourceRegistry,
     resource_provider: Option<Arc<dyn ResourceProvider>>,
+    completion_provider: Option<Arc<dyn CompletionProvider>>,
     /// Tools excluded by `tool_profiles`; never registered.
     disabled_tools: HashSet<String>,
     /// Tool names named by `tool_profiles`, and every tool name offered to
@@ -222,6 +226,9 @@ impl McpProxyServer {
         if !self.inner.prompts.is_empty() {
             capabilities.prompts = Some(PromptsCapability::default());
         }
+        if self.inner.completion_provider.is_some() {
+            capabilities.completions = Some(JsonObject::new());
+        }
         if let Some(provider) = &self.inner.resource_provider {
             if let Some(resources) = capabilities.resources.as_mut() {
                 if provider.supports_subscriptions() {
@@ -232,6 +239,33 @@ impl McpProxyServer {
             }
         }
         capabilities
+    }
+
+    /// Answer one completion request, trimming duplicates and the protocol cap.
+    pub async fn complete_arguments(
+        &self,
+        reference: CompletionReference,
+        argument: &str,
+        value: &str,
+        context: std::collections::HashMap<String, String>,
+    ) -> Result<Vec<String>, ProxyError> {
+        let Some(provider) = &self.inner.completion_provider else {
+            return Ok(Vec::new());
+        };
+        let request = CompletionRequest {
+            reference,
+            argument: argument.to_string(),
+            value: value.to_string(),
+            context,
+        };
+        let values = provider.complete(&request).await?;
+        let mut seen = std::collections::HashSet::new();
+        let mut unique: Vec<String> = values
+            .into_iter()
+            .filter(|value| !value.is_empty() && seen.insert(value.clone()))
+            .collect();
+        unique.truncate(CompletionInfo::MAX_VALUES);
+        Ok(unique)
     }
 
     /// Static specs plus provider entries, with static URIs winning a collision.
@@ -447,6 +481,7 @@ impl McpProxyServerBuilder {
             prompts: PromptRegistry::default(),
             resources: ResourceRegistry::new(),
             resource_provider: None,
+            completion_provider: None,
             disabled_tools: HashSet::new(),
             assigned_tools: HashSet::new(),
             offered_tools: HashSet::new(),
@@ -595,6 +630,12 @@ impl McpProxyServerBuilder {
         self
     }
 
+    /// Answer `completion/complete` for prompt and resource-template arguments.
+    pub fn completion_provider(mut self, provider: Arc<dyn CompletionProvider>) -> Self {
+        self.completion_provider = Some(provider);
+        self
+    }
+
     pub fn build(self) -> Result<McpProxyServer, ProxyError> {
         let mut unknown: Vec<_> = self
             .assigned_tools
@@ -678,6 +719,7 @@ impl McpProxyServerBuilder {
                 prompts: self.prompts,
                 resources: self.resources,
                 resource_provider: self.resource_provider,
+                completion_provider: self.completion_provider,
                 rest,
                 graphql,
             }),
@@ -734,6 +776,46 @@ impl ServerHandler for McpProxyServer {
             Ok(result) => Ok(result_to_call(result, &request.name).into()),
             Err(err) => Ok(CallToolResult::error(vec![ContentBlock::text(err.to_string())]).into()),
         }
+    }
+
+    async fn complete(
+        &self,
+        request: CompleteRequestParams,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<CompleteResult, McpError> {
+        if self.inner.completion_provider.is_none() {
+            return Err(McpError::method_not_found::<
+                rmcp::model::CompleteRequestMethod,
+            >());
+        }
+        let reference = match request.r#ref {
+            CompletionRef::Prompt(prompt) => CompletionReference::Prompt { name: prompt.name },
+            CompletionRef::Resource(resource) => {
+                CompletionReference::ResourceTemplate { uri: resource.uri }
+            }
+            _ => {
+                return Err(McpError::invalid_params(
+                    "unsupported completion reference",
+                    None,
+                ))
+            }
+        };
+        let context = request
+            .context
+            .and_then(|context| context.arguments)
+            .unwrap_or_default();
+        let values = self
+            .complete_arguments(
+                reference,
+                &request.argument.name,
+                &request.argument.value,
+                context,
+            )
+            .await
+            .map_err(McpError::from)?;
+        let completion =
+            CompletionInfo::new(values).map_err(|error| McpError::internal_error(error, None))?;
+        Ok(CompleteResult::new(completion))
     }
 
     async fn list_prompts(
