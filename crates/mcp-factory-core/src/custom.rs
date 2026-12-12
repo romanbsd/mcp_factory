@@ -2,6 +2,10 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use rmcp::model::{
+    ElicitRequestParams, ElicitationAction, ElicitationSchema, ElicitationSchemaBuilder,
+};
+use rmcp::service::{ElicitationMode, RequestContext, RoleServer};
 use serde_json::Value;
 
 use crate::error::ProxyError;
@@ -64,37 +68,163 @@ pub struct CustomToolSpec {
     pub handler: Arc<dyn CustomToolHandler>,
 }
 
+/// What a tool call may ask the client to do.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ElicitationOutcome {
+    /// The client accepted and returned data matching the requested schema.
+    /// `Value::Null` means the client accepted without sending content.
+    Accepted(Value),
+    /// The user declined; the operation should stop without treating it as an error.
+    Declined,
+    /// The user cancelled the whole operation.
+    Cancelled,
+    /// The client did not declare the elicitation capability.
+    Unsupported,
+}
+
+/// Per-call context handed to [`ContextualToolHandler`].
+///
+/// Wraps the runtime request so a tool can check cancellation, report progress,
+/// and (when the client declared the capability) ask the user for confirmation
+/// without any server-specific types.
+pub struct ToolContext {
+    request: RequestContext<RoleServer>,
+}
+
+impl ToolContext {
+    pub fn new(request: RequestContext<RoleServer>) -> Self {
+        Self { request }
+    }
+
+    pub fn peer(&self) -> &rmcp::service::Peer<RoleServer> {
+        &self.request.peer
+    }
+
+    pub fn request_id(&self) -> &rmcp::model::RequestId {
+        &self.request.id
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.request.ct.is_cancelled()
+    }
+
+    pub fn cancellation(&self) -> tokio_util::sync::CancellationToken {
+        self.request.ct.clone()
+    }
+
+    /// True only when the client accepts the form mode this crate sends.
+    pub fn supports_elicitation(&self) -> bool {
+        self.request
+            .peer
+            .supported_elicitation_modes()
+            .contains(&ElicitationMode::Form)
+    }
+
+    /// Ask the user to confirm or fill a form described by `schema`.
+    ///
+    /// Returns [`ElicitationOutcome::Unsupported`] when the client did not
+    /// declare elicitation, so a caller can keep a documented
+    /// explicit-parameter fallback instead of failing.
+    pub async fn elicit(
+        &self,
+        message: impl Into<String>,
+        schema: ElicitationSchema,
+    ) -> Result<ElicitationOutcome, ProxyError> {
+        if !self.supports_elicitation() {
+            return Ok(ElicitationOutcome::Unsupported);
+        }
+        let result = self
+            .request
+            .peer
+            .create_elicitation(ElicitRequestParams::FormElicitationParams {
+                meta: None,
+                message: message.into(),
+                requested_schema: schema,
+            })
+            .await
+            .map_err(|error| ProxyError::Other(format!("elicitation failed: {error}")))?;
+        let outcome = match result.action {
+            ElicitationAction::Accept => {
+                ElicitationOutcome::Accepted(result.content.unwrap_or(Value::Null))
+            }
+            ElicitationAction::Decline => ElicitationOutcome::Declined,
+            ElicitationAction::Cancel => ElicitationOutcome::Cancelled,
+            _ => {
+                return Err(ProxyError::Other(
+                    "client returned an unknown elicitation action".into(),
+                ))
+            }
+        };
+        Ok(outcome)
+    }
+}
+
+/// One-field confirmation schema: `{"confirm": true}`.
+pub fn confirmation_schema() -> Result<ElicitationSchema, ProxyError> {
+    ElicitationSchemaBuilder::new()
+        .required_bool("confirm")
+        .title("Confirm")
+        .build()
+        .map_err(|error| ProxyError::Config(format!("invalid confirmation schema: {error}")))
+}
+
+/// Async implementation for a handwritten MCP tool that needs request context.
+#[async_trait]
+pub trait ContextualToolHandler: Send + Sync {
+    async fn call(
+        &self,
+        context: &ToolContext,
+        invoker: &dyn OperationInvoker,
+        arguments: Value,
+    ) -> Result<ToolResult, ProxyError>;
+}
+
+/// Metadata and implementation for one context-aware handwritten tool.
+#[derive(Clone)]
+pub struct ContextualToolSpec {
+    pub name: String,
+    pub description: String,
+    pub input_schema: Value,
+    pub hints: ToolHints,
+    pub handler: Arc<dyn ContextualToolHandler>,
+}
+
+/// Compile the input schema and validate the declared output schema once, so a
+/// registration-time mistake fails before any tool is listed.
+fn compile_validator(
+    name: &str,
+    input_schema: &Value,
+    hints: &ToolHints,
+) -> Result<jsonschema::Validator, ProxyError> {
+    let validator = jsonschema::validator_for(input_schema).map_err(|error| {
+        ProxyError::Validation(format!("invalid schema for tool {name}: {error}"))
+    })?;
+    if let Some(output_schema) = &hints.output_schema {
+        if !output_schema.is_object() {
+            return Err(ProxyError::Validation(format!(
+                "invalid output schema for tool {name}: output_schema must be an object"
+            )));
+        }
+        jsonschema::validator_for(output_schema).map_err(|error| {
+            ProxyError::Validation(format!("invalid output schema for tool {name}: {error}"))
+        })?;
+    }
+    Ok(validator)
+}
+
 #[derive(Default)]
 pub(crate) struct CustomToolRegistry {
     tools: HashMap<String, CustomToolSpec>,
+    contextual: HashMap<String, ContextualToolSpec>,
     validators: HashMap<String, jsonschema::Validator>,
 }
 
 impl CustomToolRegistry {
     pub(crate) fn register(&mut self, tool: CustomToolSpec) -> Result<(), ProxyError> {
-        if self.tools.contains_key(&tool.name) {
+        if self.contains(&tool.name) {
             return Err(ProxyError::DuplicateTool(tool.name.clone()));
         }
-        let validator = jsonschema::validator_for(&tool.input_schema).map_err(|error| {
-            ProxyError::Validation(format!("invalid schema for tool {}: {error}", tool.name))
-        })?;
-        // Validate a declared output schema the same way as the input schema so a
-        // non-object or malformed output_schema fails registration, not later
-        // during list_tools discovery.
-        if let Some(output_schema) = &tool.hints.output_schema {
-            if !output_schema.is_object() {
-                return Err(ProxyError::Validation(format!(
-                    "invalid output schema for tool {}: output_schema must be an object",
-                    tool.name
-                )));
-            }
-            jsonschema::validator_for(output_schema).map_err(|error| {
-                ProxyError::Validation(format!(
-                    "invalid output schema for tool {}: {error}",
-                    tool.name
-                ))
-            })?;
-        }
+        let validator = compile_validator(&tool.name, &tool.input_schema, &tool.hints)?;
         self.validators.insert(tool.name.clone(), validator);
         self.tools.insert(tool.name.clone(), tool);
         Ok(())
@@ -107,6 +237,29 @@ impl CustomToolRegistry {
         for tool in tools {
             self.register(tool)?;
         }
+        Ok(())
+    }
+
+    pub(crate) fn register_contextual_many(
+        &mut self,
+        tools: impl IntoIterator<Item = ContextualToolSpec>,
+    ) -> Result<(), ProxyError> {
+        for tool in tools {
+            self.register_contextual(tool)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn register_contextual(
+        &mut self,
+        tool: ContextualToolSpec,
+    ) -> Result<(), ProxyError> {
+        if self.contains(&tool.name) {
+            return Err(ProxyError::DuplicateTool(tool.name.clone()));
+        }
+        let validator = compile_validator(&tool.name, &tool.input_schema, &tool.hints)?;
+        self.validators.insert(tool.name.clone(), validator);
+        self.contextual.insert(tool.name.clone(), tool);
         Ok(())
     }
 
@@ -123,22 +276,33 @@ impl CustomToolRegistry {
         self.tools.get(name)
     }
 
+    pub(crate) fn get_contextual(&self, name: &str) -> Option<&ContextualToolSpec> {
+        self.contextual.get(name)
+    }
+
     pub(crate) fn iter(&self) -> impl Iterator<Item = &CustomToolSpec> {
         self.tools.values()
     }
 
+    pub(crate) fn iter_contextual(&self) -> impl Iterator<Item = &ContextualToolSpec> {
+        self.contextual.values()
+    }
+
     pub(crate) fn len(&self) -> usize {
-        self.tools.len()
+        self.tools.len() + self.contextual.len()
     }
 
     pub(crate) fn contains(&self, name: &str) -> bool {
-        self.tools.contains_key(name)
+        self.tools.contains_key(name) || self.contextual.contains_key(name)
     }
 
     pub(crate) fn retain(&mut self, mut keep: impl FnMut(&str) -> bool) {
         self.tools.retain(|name, _| keep(name));
+        self.contextual.retain(|name, _| keep(name));
         let tools = &self.tools;
-        self.validators.retain(|name, _| tools.contains_key(name));
+        let contextual = &self.contextual;
+        self.validators
+            .retain(|name, _| tools.contains_key(name) || contextual.contains_key(name));
     }
 }
 

@@ -3,21 +3,28 @@ use std::sync::Arc;
 
 use rmcp::handler::server::ServerHandler;
 use rmcp::model::{
-    CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, ListResourcesResult,
-    ListToolsResult, MetaObject, PaginatedRequestParams, ReadResourceRequestParams,
-    ReadResourceResponse, ReadResourceResult, Resource, ResourceContents, ServerCapabilities,
-    ServerConfig, Tool, ToolAnnotations,
+    CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, GetPromptRequestParams,
+    GetPromptResponse, GetPromptResult, ListPromptsResult, ListResourceTemplatesResult,
+    ListResourcesResult, ListToolsResult, MetaObject, PaginatedRequestParams, PromptsCapability,
+    ReadResourceRequestParams, ReadResourceResponse, ReadResourceResult, Resource,
+    ResourceContents, ResourceTemplate, ServerCapabilities, ServerConfig, SubscribeRequestParams,
+    Tool, ToolAnnotations, UnsubscribeRequestParams,
 };
 use rmcp::service::{NotificationContext, RequestContext, RoleServer};
 use rmcp::ErrorData as McpError;
 use serde_json::Value;
 
 use crate::config::ProxyConfig;
-use crate::custom::{CustomToolRegistry, CustomToolSpec, OperationInvoker};
+use crate::custom::{
+    ContextualToolSpec, CustomToolRegistry, CustomToolSpec, OperationInvoker, ToolContext,
+};
 use crate::error::ProxyError;
 use crate::graphql::GraphQLProxyExecutor;
 use crate::operations::{OperationDescriptor, OperationRegistry};
-use crate::resources::{ResourceRegistry, ResourceSpec};
+use crate::prompts::{PromptRegistry, PromptSpec};
+use crate::resources::{
+    ResourceNotifier, ResourcePayload, ResourceProvider, ResourceRegistry, ResourceSpec,
+};
 use crate::rest::RestProxyExecutor;
 use crate::tools::{ExecutionKind, ToolBody, ToolRegistry, ToolResult, ToolSpec};
 
@@ -33,7 +40,9 @@ struct McpProxyServerInner {
     tools: ToolRegistry,
     operations: OperationRegistry,
     custom_tools: CustomToolRegistry,
+    prompts: PromptRegistry,
     resources: ResourceRegistry,
+    resource_provider: Option<Arc<dyn ResourceProvider>>,
     rest: RestProxyExecutor,
     graphql: GraphQLProxyExecutor,
     exposed_operations: HashSet<String>,
@@ -46,7 +55,9 @@ pub struct McpProxyServerBuilder {
     tools: ToolRegistry,
     operations: OperationRegistry,
     custom_tools: CustomToolRegistry,
+    prompts: PromptRegistry,
     resources: ResourceRegistry,
+    resource_provider: Option<Arc<dyn ResourceProvider>>,
     /// Tools excluded by `tool_profiles`; never registered.
     disabled_tools: HashSet<String>,
     /// Tool names named by `tool_profiles`, and every tool name offered to
@@ -123,7 +134,7 @@ impl McpProxyServer {
     }
 
     pub async fn invoke_tool(&self, name: &str, args: Value) -> Result<String, ProxyError> {
-        let result = self.dispatch_by_name(name, args).await?;
+        let result = self.dispatch_by_name(name, args, None).await?;
         if result.is_error {
             return Err(ProxyError::Other(result.into_text()));
         }
@@ -170,6 +181,7 @@ impl McpProxyServer {
         &self,
         name: &str,
         mut args: Value,
+        context: Option<&ToolContext>,
     ) -> Result<ToolResult, ProxyError> {
         self.check_identity()?;
         if self.inner.tools.get(name).is_some() || self.inner.exposed_operations.contains(name) {
@@ -184,7 +196,146 @@ impl McpProxyServer {
             };
             return tool.handler.call(&invoker, args).await;
         }
+        if let Some(tool) = self.inner.custom_tools.get_contextual(name) {
+            let Some(context) = context else {
+                return Err(ProxyError::Validation(format!(
+                    "{name} requires an MCP request context and cannot be invoked internally"
+                )));
+            };
+            self.inner.custom_tools.validate(name, &args)?;
+            let invoker = ScopedInvoker {
+                server: self,
+                allow_mutation: tool.hints.read_only != Some(true),
+            };
+            return tool.handler.call(context, &invoker, args).await;
+        }
         Err(ProxyError::ToolNotFound(name.to_string()))
+    }
+
+    /// Capabilities for this registration set. Only providers that declare
+    /// support get the matching flags.
+    pub fn capabilities(&self) -> ServerCapabilities {
+        let mut capabilities = ServerCapabilities::builder()
+            .enable_tools()
+            .enable_resources()
+            .build();
+        if !self.inner.prompts.is_empty() {
+            capabilities.prompts = Some(PromptsCapability::default());
+        }
+        if let Some(provider) = &self.inner.resource_provider {
+            if let Some(resources) = capabilities.resources.as_mut() {
+                if provider.supports_subscriptions() {
+                    resources.subscribe = Some(true);
+                }
+                // The provider list is computed per request, so it can change.
+                resources.list_changed = Some(true);
+            }
+        }
+        capabilities
+    }
+
+    /// Static specs plus provider entries, with static URIs winning a collision.
+    pub fn resource_entries(&self) -> Vec<Resource> {
+        let mut resources: Vec<Resource> = self
+            .inner
+            .resources
+            .iter()
+            .map(|resource| {
+                Resource::new(&resource.uri, &resource.name)
+                    .with_description(&resource.description)
+                    .with_mime_type(&resource.mime_type)
+            })
+            .collect();
+        if let Some(provider) = &self.inner.resource_provider {
+            resources.extend(
+                provider
+                    .resources()
+                    .into_iter()
+                    .filter(|entry| self.inner.resources.get(&entry.uri).is_none())
+                    .map(|entry| {
+                        Resource::new(entry.uri, entry.name)
+                            .with_description(entry.description)
+                            .with_mime_type(entry.mime_type)
+                    }),
+            );
+        }
+        resources
+    }
+
+    /// Declared resource templates, if a provider is registered.
+    pub fn resource_templates(&self) -> Vec<ResourceTemplate> {
+        self.inner
+            .resource_provider
+            .as_ref()
+            .map(|provider| {
+                provider
+                    .templates()
+                    .into_iter()
+                    .map(|entry| {
+                        let mut template = ResourceTemplate::new(entry.uri_template, entry.name)
+                            .with_description(entry.description)
+                            .with_mime_type(entry.mime_type);
+                        if let Some(title) = entry.title {
+                            template = template.with_title(title);
+                        }
+                        template
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// Read a resource: a static spec first, then the registered provider.
+    pub async fn read_resource_content_any(
+        &self,
+        uri: &str,
+    ) -> Result<ResourceContents, ProxyError> {
+        match self.read_resource_content(uri) {
+            Ok(content) => {
+                let mime = self
+                    .inner
+                    .resources
+                    .get(uri)
+                    .map(|resource| resource.mime_type.as_str())
+                    .unwrap_or("application/json");
+                return Ok(ResourceContents::text(content, uri).with_mime_type(mime));
+            }
+            Err(ProxyError::ResourceNotFound(_)) => {}
+            Err(error) => return Err(error),
+        }
+        let Some(provider) = &self.inner.resource_provider else {
+            return Err(ProxyError::ResourceNotFound(uri.to_string()));
+        };
+        let Some(content) = provider.read(uri).await? else {
+            return Err(ProxyError::ResourceNotFound(uri.to_string()));
+        };
+        let ResourcePayload { body, mime_type } = content;
+        Ok(match body {
+            crate::resources::ResourceBody::Text(text) => {
+                ResourceContents::text(text, uri).with_mime_type(mime_type)
+            }
+            crate::resources::ResourceBody::Blob(bytes) => {
+                use base64::Engine;
+                let encoded = base64::engine::general_purpose::STANDARD.encode(bytes);
+                ResourceContents::blob(encoded, uri).with_mime_type(mime_type)
+            }
+        })
+    }
+
+    /// Prompt descriptors for `prompts/list`.
+    pub fn prompt_metadata(&self) -> Vec<rmcp::model::Prompt> {
+        self.inner.prompts.metadata()
+    }
+
+    /// Render one prompt, validating its arguments first.
+    pub async fn render_prompt(
+        &self,
+        name: &str,
+        arguments: Value,
+    ) -> Result<GetPromptResult, ProxyError> {
+        let prompt = self.inner.prompts.resolve(name, &arguments)?;
+        let messages = prompt.handler.render(arguments).await?;
+        Ok(GetPromptResult::new(messages))
     }
 
     pub fn read_resource_content(&self, uri: &str) -> Result<String, ProxyError> {
@@ -293,7 +444,9 @@ impl McpProxyServerBuilder {
             tools: ToolRegistry::new(),
             operations: OperationRegistry::default(),
             custom_tools: CustomToolRegistry::default(),
+            prompts: PromptRegistry::default(),
             resources: ResourceRegistry::new(),
+            resource_provider: None,
             disabled_tools: HashSet::new(),
             assigned_tools: HashSet::new(),
             offered_tools: HashSet::new(),
@@ -390,6 +543,24 @@ impl McpProxyServerBuilder {
         Ok(self)
     }
 
+    pub fn contextual_tools(mut self, tools: &[ContextualToolSpec]) -> Result<Self, ProxyError> {
+        self.offered_tools
+            .extend(tools.iter().map(|tool| tool.name.clone()));
+        let tools: Vec<_> = tools
+            .iter()
+            .filter(|tool| !self.disabled_tools.contains(&tool.name))
+            .collect();
+        if let Some(duplicate) = tools
+            .iter()
+            .find(|tool| self.tools.get(&tool.name).is_some())
+        {
+            return Err(ProxyError::DuplicateTool(duplicate.name.clone()));
+        }
+        self.custom_tools
+            .register_contextual_many(tools.into_iter().cloned())?;
+        Ok(self)
+    }
+
     pub fn custom_tools(mut self, tools: &[CustomToolSpec]) -> Result<Self, ProxyError> {
         self.offered_tools
             .extend(tools.iter().map(|tool| tool.name.clone()));
@@ -408,9 +579,20 @@ impl McpProxyServerBuilder {
         Ok(self)
     }
 
+    pub fn prompts(mut self, prompts: &[PromptSpec]) -> Result<Self, ProxyError> {
+        self.prompts.register_many(prompts.iter().cloned())?;
+        Ok(self)
+    }
+
     pub fn resources(mut self, resources: &[ResourceSpec]) -> Result<Self, ProxyError> {
         self.resources.register_many(resources.iter().cloned())?;
         Ok(self)
+    }
+
+    /// Serve resources that are computed at read time (templates included).
+    pub fn resource_provider(mut self, provider: Arc<dyn ResourceProvider>) -> Self {
+        self.resource_provider = Some(provider);
+        self
     }
 
     pub fn build(self) -> Result<McpProxyServer, ProxyError> {
@@ -447,6 +629,11 @@ impl McpProxyServerBuilder {
                 tool_spec_to_rmcp(spec)
             }))
             .chain(self.custom_tools.iter().map(custom_tool_spec_to_rmcp))
+            .chain(
+                self.custom_tools
+                    .iter_contextual()
+                    .map(contextual_tool_spec_to_rmcp),
+            )
             .collect::<Result<Vec<_>, _>>()?;
         tool_metadata.sort_by(|a, b| a.name.cmp(&b.name));
         // One shared client so the connection pool / TLS setup is reused across
@@ -488,7 +675,9 @@ impl McpProxyServerBuilder {
                 exposed_operations,
                 tool_metadata,
                 custom_tools: self.custom_tools,
+                prompts: self.prompts,
                 resources: self.resources,
+                resource_provider: self.resource_provider,
                 rest,
                 graphql,
             }),
@@ -498,12 +687,8 @@ impl McpProxyServerBuilder {
 
 impl ServerHandler for McpProxyServer {
     fn get_info(&self) -> ServerConfig {
-        let mut info = ServerConfig::new(
-            ServerCapabilities::builder()
-                .enable_tools()
-                .enable_resources()
-                .build(),
-        );
+        let capabilities = self.capabilities();
+        let mut info = ServerConfig::new(capabilities);
         if !self.inner.config.server_name.is_empty() {
             info.server_info.name = self.inner.config.server_name.clone();
         }
@@ -541,10 +726,41 @@ impl ServerHandler for McpProxyServer {
             .and_then(|parts| parts.extensions.get::<crate::auth::HttpIdentity>())
             .map(|identity| self.with_request_auth(identity.auth.clone()));
         let server = scoped.as_ref().unwrap_or(self);
-        match server.dispatch_by_name(&request.name, args).await {
+        let tool_context = ToolContext::new(context.clone());
+        match server
+            .dispatch_by_name(&request.name, args, Some(&tool_context))
+            .await
+        {
             Ok(result) => Ok(result_to_call(result, &request.name).into()),
             Err(err) => Ok(CallToolResult::error(vec![ContentBlock::text(err.to_string())]).into()),
         }
+    }
+
+    async fn list_prompts(
+        &self,
+        _request: Option<PaginatedRequestParams>,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<ListPromptsResult, McpError> {
+        Ok(ListPromptsResult {
+            prompts: self.prompt_metadata(),
+            ..Default::default()
+        })
+    }
+
+    async fn get_prompt(
+        &self,
+        request: GetPromptRequestParams,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<GetPromptResponse, McpError> {
+        let arguments = request
+            .arguments
+            .map(Value::Object)
+            .unwrap_or_else(|| Value::Object(Default::default()));
+        let prompt = self
+            .render_prompt(&request.name, arguments)
+            .await
+            .map_err(McpError::from)?;
+        Ok(prompt.into())
     }
 
     async fn list_resources(
@@ -552,18 +768,19 @@ impl ServerHandler for McpProxyServer {
         _request: Option<PaginatedRequestParams>,
         _context: RequestContext<RoleServer>,
     ) -> Result<ListResourcesResult, McpError> {
-        let resources = self
-            .inner
-            .resources
-            .iter()
-            .map(|r| {
-                Resource::new(&r.uri, &r.name)
-                    .with_description(&r.description)
-                    .with_mime_type(&r.mime_type)
-            })
-            .collect();
         Ok(ListResourcesResult {
-            resources,
+            resources: self.resource_entries(),
+            ..Default::default()
+        })
+    }
+
+    async fn list_resource_templates(
+        &self,
+        _request: Option<PaginatedRequestParams>,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<ListResourceTemplatesResult, McpError> {
+        Ok(ListResourceTemplatesResult {
+            resource_templates: self.resource_templates(),
             ..Default::default()
         })
     }
@@ -573,24 +790,54 @@ impl ServerHandler for McpProxyServer {
         request: ReadResourceRequestParams,
         _context: RequestContext<RoleServer>,
     ) -> Result<ReadResourceResponse, McpError> {
-        let content = self.read_resource_content(&request.uri)?;
-        let mime = self
-            .inner
-            .resources
-            .get(&request.uri)
-            .map(|r| r.mime_type.as_str())
-            .unwrap_or("application/json");
-        Ok(ReadResourceResult::new(vec![
-            ResourceContents::text(content, &request.uri).with_mime_type(mime)
-        ])
-        .into())
+        let contents = self
+            .read_resource_content_any(&request.uri)
+            .await
+            .map_err(McpError::from)?;
+        Ok(ReadResourceResult::new(vec![contents]).into())
     }
 
-    async fn on_initialized(&self, _context: NotificationContext<RoleServer>) {
+    async fn subscribe(
+        &self,
+        request: SubscribeRequestParams,
+        context: RequestContext<RoleServer>,
+    ) -> Result<(), McpError> {
+        let Some(provider) = &self.inner.resource_provider else {
+            return Err(ProxyError::Validation(format!(
+                "resource subscriptions are not supported: {}",
+                request.uri
+            ))
+            .into());
+        };
+        provider
+            .subscribe(&request.uri, ResourceNotifier::new(context.peer.clone()))
+            .await?;
+        Ok(())
+    }
+
+    async fn unsubscribe(
+        &self,
+        request: UnsubscribeRequestParams,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<(), McpError> {
+        let Some(provider) = &self.inner.resource_provider else {
+            return Ok(());
+        };
+        provider.unsubscribe(&request.uri).await?;
+        Ok(())
+    }
+
+    async fn on_initialized(&self, context: NotificationContext<RoleServer>) {
+        if let Some(provider) = &self.inner.resource_provider {
+            provider
+                .initialized(ResourceNotifier::new(context.peer.clone()))
+                .await;
+        }
         tracing::info!(
             server = %self.inner.config.server_name,
             tools = self.tool_count(),
             resources = self.inner.resources.iter().count(),
+            prompts = self.inner.prompts.len(),
             "MCP proxy server initialized"
         );
     }
@@ -657,6 +904,15 @@ fn tool_spec_to_rmcp(spec: &ToolSpec) -> Result<Tool, ProxyError> {
 }
 
 fn custom_tool_spec_to_rmcp(spec: &CustomToolSpec) -> Result<Tool, ProxyError> {
+    metadata_to_rmcp(
+        &spec.name,
+        &spec.description,
+        &spec.input_schema,
+        &spec.hints,
+    )
+}
+
+fn contextual_tool_spec_to_rmcp(spec: &ContextualToolSpec) -> Result<Tool, ProxyError> {
     metadata_to_rmcp(
         &spec.name,
         &spec.description,

@@ -6,6 +6,7 @@ pub mod custom;
 pub mod error;
 pub mod graphql;
 pub mod operations;
+pub mod prompts;
 pub mod resources;
 pub mod rest;
 pub mod server;
@@ -17,16 +18,25 @@ pub use async_trait::async_trait;
 pub use auth::{oauth_logout, oauth_status, run_oauth_login, AuthProvider};
 pub use chrono;
 pub use config::{AuthConfig, ProxyConfig, TransportMode};
-pub use custom::{CustomToolHandler, CustomToolSpec, OperationInvoker, ReadOnlyToolInvoker};
+pub use custom::{
+    confirmation_schema, ContextualToolHandler, ContextualToolSpec, CustomToolHandler,
+    CustomToolSpec, ElicitationOutcome, OperationInvoker, ReadOnlyToolInvoker, ToolContext,
+};
 pub use error::ProxyError;
 pub use graphql::{GraphQLOperation, GraphQLProxyExecutor};
 pub use operations::OperationDescriptor;
-pub use resources::ResourceSpec;
+pub use prompts::{user_message, PromptArgumentSpec, PromptHandler, PromptMessage, PromptSpec};
+pub use resources::{
+    ResourceBody, ResourceEntry, ResourceNotifier, ResourcePayload, ResourceProvider, ResourceSpec,
+    ResourceTemplateEntry,
+};
 pub use rest::{
     resolve_media_file, MediaUploadOperation, ParamBinding, ParamLocation, RestOperation,
     RestProxyExecutor,
 };
+pub use rmcp::model::{ElicitationSchema, ElicitationSchemaBuilder, ResourceContents};
 pub use server::McpProxyServer;
+pub use tokio_util;
 pub use tools::{ExecutionKind, ToolBody, ToolHints, ToolRegistry, ToolResult, ToolSpec};
 pub use transfers::{
     decoded_reader, read_error_prefix, shared_transfer_budget, ErrorPrefix, TransferLimits,
