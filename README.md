@@ -69,7 +69,7 @@ combined when their generated operations use absolute URLs.
 
 Generated crates include a regeneration-safe extension seam for tools that
 orchestrate several generated operations. On the first generation, `mcp-gen`
-creates `src/extensions.rs` with an empty `build_custom_tools()` function. That
+creates `src/extensions.rs` with a `build_custom_tools` stub. That
 file is handwritten ownership: subsequent `generate` or `compose` runs preserve
 it byte-for-byte while continuing to regenerate `src/main.rs`, `src/tools.rs`,
 and `src/resources.rs`.
@@ -81,8 +81,8 @@ Implement a handler with `CustomToolHandler`, describe it with
 use std::sync::Arc;
 
 use mcp_factory_core::{
-    async_trait, CustomToolHandler, CustomToolSpec, ProxyError,
-    ReadOnlyToolInvoker, ToolHints, ToolResult,
+    async_trait, CustomToolHandler, CustomToolSpec, OperationInvoker, ProxyConfig,
+    ProxyError, ToolHints, ToolResult,
 };
 use serde_json::{json, Value};
 
@@ -92,22 +92,28 @@ struct SummaryHandler;
 impl CustomToolHandler for SummaryHandler {
     async fn call(
         &self,
-        invoker: &dyn ReadOnlyToolInvoker,
+        invoker: &dyn OperationInvoker,
         arguments: Value,
     ) -> Result<ToolResult, ProxyError> {
-        let source = invoker
-            .invoke_read_only("pets_get", arguments)
-            .await?;
-        let report = json!({"summary": source.structured});
+        let source = invoker.invoke_read_only("getPet", arguments).await?;
+        if source.is_error {
+            return Ok(source);
+        }
+        let report = json!({"summary": source.json()});
         Ok(ToolResult::text(report.to_string()).with_structured(Some(report)))
     }
 }
 
-pub fn build_custom_tools() -> Vec<CustomToolSpec> {
+pub fn build_custom_tools(_config: &ProxyConfig) -> Vec<CustomToolSpec> {
     vec![CustomToolSpec {
         name: "report_pet".into(),
         description: "Build a read-only pet summary.".into(),
-        input_schema: json!({"type": "object", "additionalProperties": false}),
+        input_schema: json!({
+            "type": "object",
+            "properties": {"petId": {"type": "integer"}},
+            "required": ["petId"],
+            "additionalProperties": false
+        }),
         hints: ToolHints {
             title: Some("Report pet".into()),
             output_schema: Some(json!({"type": "object"})),
@@ -122,11 +128,13 @@ pub fn build_custom_tools() -> Vec<CustomToolSpec> {
 ```
 
 The runtime validates custom-tool input schemas, rejects duplicate generated or
-custom names at startup, and exposes only generated operations marked
-`readOnly` through `ReadOnlyToolInvoker`. A custom report therefore cannot use
-that interface to invoke a generated mutation. If an extension intentionally
-needs mutations, design and register a separate, confirmation-aware boundary;
-do not weaken the read-only invoker.
+custom names at startup, and limits `invoke_read_only` to operations marked
+`readOnly`. Tools marked read-only are blocked from calling `invoke_mutating`.
+For tools that intentionally write, enforce any required user confirmation in
+the handler.
+Generated mains register `tools::operation_catalog()`, so handwritten tools
+can call available generated operations through `OperationInvoker` even when
+tool profiles hide those operations from the client.
 
 Keep larger extensions in their own module tree and make `extensions.rs` a
 small stable entry point. The Google Play server demonstrates this layout:
@@ -146,9 +154,101 @@ mcp-gen compose ...
 cargo test
 ```
 
-The preservation test in `generator/tests/unit/test_render.py` guards this
-ownership boundary. See `google-play-mcp/README.md` for a complete operational
-example using four evidence-bearing reporting tools.
+The [generator tests](generator/tests/unit/test_render.py) cover file
+preservation and hook wiring. The [Google Play MCP](google-play-mcp/README.md)
+is a working example of handwritten reporting tools.
+
+### Add prompts, completions, and dynamic resources
+
+Declare optional hooks as `pub fn` in `src/extensions.rs`, then rerun your
+`mcp-gen generate` or `mcp-gen compose` command so the generated `main.rs`
+registers them. Each hook below can take zero arguments or one `&ProxyConfig`
+argument. If you write your own entry point, call the corresponding method on
+`McpProxyServer::builder(config)`.
+
+| Hook | Returns | Builder method | Use it to |
+|------|---------|----------------|-----------|
+| `build_contextual_tools` | `Vec<ContextualToolSpec>` | `.contextual_tools(&tools)?` | Access per-call cancellation, the client peer, and form elicitation through `ToolContext`. |
+| `build_prompts` | `Vec<PromptSpec>` | `.prompts(&prompts)?` | Offer reusable messages through `prompts/list` and `prompts/get`. Declare inputs with `PromptArgumentSpec` and render messages with `PromptHandler`. |
+| `build_resource_provider` | `Arc<dyn ResourceProvider>` | `.resource_provider(provider)` | List dynamic resources and URI templates and read text or binary `ResourcePayload`s. |
+| `build_completion_provider` | `Arc<dyn CompletionProvider>` | `.completion_provider(provider)` | Suggest values as clients fill in prompt arguments or resource template variables. |
+
+`ToolContext::elicit` returns `Unsupported` when the client lacks form
+elicitation. Handle that outcome along with `Declined`, `Cancelled`, and
+`Accepted(value)`. For a confirmation form, check the returned `confirm`
+field before proceeding. The runtime advertises prompts when at least one is
+registered and completions when a provider is registered. Prompt handlers
+receive arguments after the runtime checks for missing or blank required
+values and unexpected argument names.
+
+#### Complete argument values
+
+`completion/complete` passes your provider a `CompletionRequest` with the
+prompt name or resource template URI, the argument name, its partial `value`,
+and any already-resolved arguments in `context`. Return candidates in the
+order they should appear. The runtime removes empty strings and duplicates,
+keeps at most 100 values, and reports the pre-cap count in `total` and
+truncation in `hasMore`.
+
+For a prompt registered as `summarize` with a `period` argument, add this hook
+alongside `build_prompts` in `src/extensions.rs`:
+
+```rust
+use std::sync::Arc;
+
+use mcp_factory_core::{
+    async_trait, CompletionProvider, CompletionReference, CompletionRequest, ProxyError,
+};
+
+struct PeriodCompletions;
+
+#[async_trait]
+impl CompletionProvider for PeriodCompletions {
+    async fn complete(&self, request: &CompletionRequest) -> Result<Vec<String>, ProxyError> {
+        let CompletionReference::Prompt { name } = &request.reference else {
+            return Ok(Vec::new());
+        };
+        if name != "summarize" || request.argument != "period" {
+            return Ok(Vec::new());
+        }
+
+        Ok(["daily", "weekly", "monthly"]
+            .into_iter()
+            .filter(|period| period.starts_with(request.value.as_str()))
+            .map(str::to_owned)
+            .collect())
+    }
+}
+
+pub fn build_completion_provider() -> Arc<dyn CompletionProvider> {
+    Arc::new(PeriodCompletions)
+}
+```
+
+Use `CompletionReference::ResourceTemplate { uri }` for a template such as
+`reports://summary/{period}`. The [handler tests](crates/mcp-factory-core/tests/mcp_handler.rs)
+show how to exercise both reference kinds with `McpProxyServer::complete_result`.
+
+#### Serve resources and notify subscribers
+
+Return concrete entries from `ResourceProvider::resources()` and URI patterns
+from `templates()`. Implement `read(uri)` for concrete URIs, including those
+expanded from templates. Return `Ok(None)` for an unknown URI. Static resources
+take precedence over provider entries at the same URI.
+
+To advertise subscriptions, return `true` from `supports_subscriptions` and
+implement both `subscribe` and `unsubscribe`. Both methods receive a
+`&SessionId` from `mcp_factory_core::resources`. Store the `ResourceNotifier`
+from `subscribe` by `(URI, SessionId)` and remove only that entry on
+`unsubscribe`. Call `notifier.updated(uri)` to alert a subscriber to a changed
+resource. For list changes, keep the notifier from `initialized` by session
+and call `notifier.list_changed()`. Remove stored notifiers when a send fails.
+
+Stdio has one session. Streamable HTTP subscriptions and initialization
+notifiers require a stateful session and its `Mcp-Session-Id` header.
+Stateless HTTP rejects subscribe and unsubscribe requests to a registered
+provider. See the [HTTP tests](crates/mcp-factory-core/tests/transport_http.rs)
+for a two-session example that unsubscribes one client independently.
 
 ### Build the Google Play MCP release binary
 
@@ -298,7 +398,8 @@ Set `MCP_FACTORY_HTTP_STATELESS=true` (or top-level `http_stateless = true`
 in config) to disable MCP sessions. Stateful HTTP remains the default.
 Stateless clients send independent POSTs with `MCP-Protocol-Version`; session
 GET and DELETE are unavailable. Authentication still applies on every request.
-Upstream credential caches remain process-local.
+Upstream credential caches remain process-local. Use stateful HTTP for
+[resource subscriptions](#serve-resources-and-notify-subscribers).
 
 ## Testing
 
@@ -355,6 +456,18 @@ The runtime adapts each upstream response into the richest MCP result it can:
 Useful response headers (`Location`, `Link`, `Retry-After`, `ETag`,
 rate-limit, `Content-Range`) are surfaced under the result's `_meta` as
 `http.<header>` so the client can chain requests and respect quotas.
+
+In Rust extensions, `ToolResult::json()` consumes the result and returns its
+structured value or parses its text body as JSON. It returns `None` when the
+result has neither structured data nor JSON text.
+
+For handwritten GraphQL requests, call
+`GraphQLProxyExecutor::execute_operation(&operation, arguments)` with a
+`GraphQLOperation` containing the document and variable bindings. The executor
+uses its configured endpoint and auth provider. On partial success, the
+structured result contains the available `data`, and the text contains both
+`data` and `errors`. Check the text when you need to distinguish partial from
+complete data.
 
 ### Media uploads
 
@@ -419,6 +532,13 @@ cargo run -p mcp-factory-core --bin mcp-factory-auth -- login --config config.to
 # Or via generated server
 cargo run -- --auth-login
 ```
+
+If `src/extensions.rs` defines `build_auth_provider(&ProxyConfig)`, the
+generated server resolves that hook before handling `--auth-login`. `Ok(None)`
+keeps the configured core authentication and the built-in OAuth login path.
+`Ok(Some(provider))` uses the extension's provider and bypasses the built-in
+login. The configured external adapter must be available for startup to
+succeed. See the [provider adapter guide](crates/mcp-factory-provider-auth/README.md).
 
 Check or clear stored tokens:
 
