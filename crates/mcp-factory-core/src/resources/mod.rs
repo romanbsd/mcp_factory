@@ -118,6 +118,25 @@ impl SessionId {
         &self.0
     }
 
+    /// Identity to use for a subscription request.
+    ///
+    /// Stateless HTTP has no `Mcp-Session-Id`, so there is no session to scope a
+    /// subscription to; such requests are rejected instead of silently sharing
+    /// one bucket with every other client.
+    pub fn for_subscription(
+        parts: Option<&axum::http::request::Parts>,
+        transport: crate::config::TransportMode,
+    ) -> Result<Self, ProxyError> {
+        match parts {
+            Some(parts) => Ok(Self::from_parts(Some(parts))),
+            None if transport == crate::config::TransportMode::Http => Err(ProxyError::Validation(
+                "resource subscriptions require an Mcp-Session-Id (stateless HTTP has no session)"
+                    .into(),
+            )),
+            None => Ok(Self::stdio()),
+        }
+    }
+
     /// Derive the session from injected HTTP request parts. Stdio and stateless
     /// requests share the `stdio` identity.
     pub fn from_parts(parts: Option<&axum::http::request::Parts>) -> Self {
@@ -215,6 +234,18 @@ pub trait ResourceProvider: Send + Sync {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn subscriptions_need_a_session_on_http() {
+        use crate::config::TransportMode;
+        assert!(SessionId::for_subscription(None, TransportMode::Http).is_err());
+        assert_eq!(
+            SessionId::for_subscription(None, TransportMode::Stdio)
+                .unwrap()
+                .as_str(),
+            "stdio"
+        );
+    }
 
     #[test]
     fn session_id_comes_from_the_http_header() {
