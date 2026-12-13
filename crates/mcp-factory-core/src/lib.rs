@@ -1,6 +1,7 @@
 //! MCP Factory core runtime: proxy MCP tools to REST and GraphQL backends.
 
 pub mod auth;
+pub mod completions;
 pub mod config;
 pub mod custom;
 pub mod error;
@@ -17,6 +18,7 @@ pub mod transport;
 pub use async_trait::async_trait;
 pub use auth::{oauth_logout, oauth_status, run_oauth_login, AuthProvider};
 pub use chrono;
+pub use completions::{CompletionProvider, CompletionReference, CompletionRequest};
 pub use config::{AuthConfig, ProxyConfig, TransportMode};
 pub use custom::{
     confirmation_schema, ContextualToolHandler, ContextualToolSpec, CustomToolHandler,
@@ -34,7 +36,10 @@ pub use rest::{
     resolve_media_file, MediaUploadOperation, ParamBinding, ParamLocation, RestOperation,
     RestProxyExecutor,
 };
-pub use rmcp::model::{ElicitationSchema, ElicitationSchemaBuilder, ResourceContents};
+pub use rmcp::model::{
+    ArgumentInfo, CompleteRequestParams, CompleteResult, CompletionContext, ElicitationSchema,
+    ElicitationSchemaBuilder, Reference, ResourceContents,
+};
 pub use server::McpProxyServer;
 pub use tokio_util;
 pub use tools::{ExecutionKind, ToolBody, ToolHints, ToolRegistry, ToolResult, ToolSpec};

@@ -263,3 +263,18 @@ def test_contextual_and_provider_hooks_are_wired(tmp_path: Path) -> None:
     assert "extensions::build_resource_provider(&config);" in main
     assert ".contextual_tools(&contextual_tools)?" in main
     assert ".resource_provider(resource_provider)" in main
+
+
+def test_completion_provider_hook_is_wired(tmp_path: Path) -> None:
+    output = tmp_path / "server"
+    output.joinpath("src").mkdir(parents=True)
+    (output / "src" / "extensions.rs").write_text(
+        "pub fn build_completion_provider(cfg: &mcp_factory_core::ProxyConfig)"
+        " -> std::sync::Arc<dyn mcp_factory_core::completions::CompletionProvider> { unimplemented!() }",
+        encoding="utf-8",
+    )
+
+    main = _render_empty(output)
+
+    assert "extensions::build_completion_provider(&config);" in main
+    assert ".completion_provider(completion_provider)" in main

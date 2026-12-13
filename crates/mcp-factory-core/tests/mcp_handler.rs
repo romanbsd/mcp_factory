@@ -2,6 +2,7 @@ mod common;
 
 use std::sync::Arc;
 
+use mcp_factory_core::completions::{CompletionProvider, CompletionReference, CompletionRequest};
 use mcp_factory_core::prompts::{
     user_message, PromptArgumentSpec, PromptHandler, PromptMessage, PromptSpec,
 };
@@ -702,4 +703,121 @@ fn provider_resources_do_not_duplicate_static_uris() {
     let entries = server.resource_entries();
     assert_eq!(entries.len(), 1);
     assert_eq!(entries[0].name, "static");
+}
+
+struct FixedCompletions;
+
+#[async_trait]
+impl CompletionProvider for FixedCompletions {
+    async fn complete(&self, request: &CompletionRequest) -> Result<Vec<String>, ProxyError> {
+        assert_eq!(request.argument, "note_id");
+        let mut values = vec!["a".to_string(), "a".to_string(), String::new()];
+        values.extend((0..150).map(|index| format!("value-{index}")));
+        Ok(values)
+    }
+}
+
+#[tokio::test]
+async fn completion_results_are_deduped_and_capped() {
+    let server = McpProxyServer::builder(ProxyConfig::default())
+        .completion_provider(Arc::new(FixedCompletions))
+        .build()
+        .unwrap();
+    assert!(server.capabilities().completions.is_some());
+
+    let values = server
+        .complete_arguments(
+            CompletionReference::Prompt { name: "p".into() },
+            "note_id",
+            "",
+            Default::default(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(values.len(), 100);
+    assert_eq!(values[0], "a");
+    assert!(!values.iter().any(|value| value.is_empty()));
+    assert_eq!(values.iter().filter(|value| *value == "a").count(), 1);
+}
+
+#[tokio::test]
+async fn completion_capability_is_absent_without_a_provider() {
+    let server = McpProxyServer::builder(ProxyConfig::default())
+        .build()
+        .unwrap();
+    assert!(server.capabilities().completions.is_none());
+    assert!(server
+        .complete_arguments(
+            CompletionReference::Prompt { name: "p".into() },
+            "note_id",
+            "",
+            Default::default(),
+        )
+        .await
+        .unwrap()
+        .is_empty());
+}
+
+use std::sync::Mutex;
+
+struct RecordingCompletions {
+    seen: Mutex<Option<CompletionRequest>>,
+}
+
+#[async_trait]
+impl CompletionProvider for RecordingCompletions {
+    async fn complete(&self, request: &CompletionRequest) -> Result<Vec<String>, ProxyError> {
+        *self.seen.lock().unwrap() = Some(request.clone());
+        Ok((0..152).map(|index| format!("value-{index}")).collect())
+    }
+}
+
+#[tokio::test]
+async fn complete_result_maps_references_and_reports_truncation() {
+    use mcp_factory_core::{ArgumentInfo, CompleteRequestParams, CompletionContext, Reference};
+
+    let provider = Arc::new(RecordingCompletions {
+        seen: Mutex::new(None),
+    });
+    let server = McpProxyServer::builder(ProxyConfig::default())
+        .completion_provider(provider.clone())
+        .build()
+        .unwrap();
+
+    let mut context = std::collections::HashMap::new();
+    context.insert("notebook_id".to_string(), "nb".to_string());
+    let request = CompleteRequestParams::new(
+        Reference::for_prompt("summarize_note"),
+        ArgumentInfo::new("note_id", "alp"),
+    )
+    .with_context(CompletionContext::with_arguments(context));
+
+    let result = server.complete_result(request).await.unwrap();
+    assert_eq!(result.completion.values.len(), 100);
+    assert_eq!(result.completion.total, Some(152));
+    assert_eq!(result.completion.has_more, Some(true));
+    let seen = provider.seen.lock().unwrap().clone().unwrap();
+    assert_eq!(
+        seen.reference,
+        CompletionReference::Prompt {
+            name: "summarize_note".into()
+        }
+    );
+    assert_eq!(
+        seen.context.get("notebook_id").map(String::as_str),
+        Some("nb")
+    );
+
+    let request = CompleteRequestParams::new(
+        Reference::for_resource("upnote://tag/{tag}"),
+        ArgumentInfo::new("tag", "work"),
+    );
+    server.complete_result(request).await.unwrap();
+    let seen = provider.seen.lock().unwrap().clone().unwrap();
+    assert_eq!(
+        seen.reference,
+        CompletionReference::ResourceTemplate {
+            uri: "upnote://tag/{tag}".into()
+        }
+    );
 }

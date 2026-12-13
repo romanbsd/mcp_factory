@@ -141,6 +141,9 @@ def render_crate(
     context["extensions_have_resource_provider"] = bool(
         re.search(r"pub\s+fn\s+build_resource_provider\s*\(", extension_source)
     )
+    context["extensions_have_completion_provider"] = bool(
+        re.search(r"pub\s+fn\s+build_completion_provider\s*\(", extension_source)
+    )
 
     def takes_config(function: str) -> bool:
         """Any first parameter counts, regardless of how the author named it."""
@@ -150,6 +153,9 @@ def render_crate(
     context["extensions_contextual_take_config"] = takes_config("build_contextual_tools")
     context["extensions_resource_provider_take_config"] = takes_config(
         "build_resource_provider"
+    )
+    context["extensions_completion_provider_take_config"] = takes_config(
+        "build_completion_provider"
     )
 
     templates = {
