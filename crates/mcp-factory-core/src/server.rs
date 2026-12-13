@@ -25,7 +25,7 @@ use crate::graphql::GraphQLProxyExecutor;
 use crate::operations::{OperationDescriptor, OperationRegistry};
 use crate::prompts::{PromptRegistry, PromptSpec};
 use crate::resources::{
-    ResourceNotifier, ResourcePayload, ResourceProvider, ResourceRegistry, ResourceSpec,
+    ResourceNotifier, ResourcePayload, ResourceProvider, ResourceRegistry, ResourceSpec, SessionId,
 };
 use crate::rest::RestProxyExecutor;
 use crate::tools::{ExecutionKind, ToolBody, ToolRegistry, ToolResult, ToolSpec};
@@ -916,8 +916,13 @@ impl ServerHandler for McpProxyServer {
             ))
             .into());
         };
+        let session = SessionId::from_parts(context.extensions.get::<axum::http::request::Parts>());
         provider
-            .subscribe(&request.uri, ResourceNotifier::new(context.peer.clone()))
+            .subscribe(
+                &session,
+                &request.uri,
+                ResourceNotifier::new(context.peer.clone(), session.clone()),
+            )
             .await?;
         Ok(())
     }
@@ -925,19 +930,23 @@ impl ServerHandler for McpProxyServer {
     async fn unsubscribe(
         &self,
         request: UnsubscribeRequestParams,
-        _context: RequestContext<RoleServer>,
+        context: RequestContext<RoleServer>,
     ) -> Result<(), McpError> {
         let Some(provider) = &self.inner.resource_provider else {
             return Ok(());
         };
-        provider.unsubscribe(&request.uri).await?;
+        let session = SessionId::from_parts(context.extensions.get::<axum::http::request::Parts>());
+        provider.unsubscribe(&session, &request.uri).await?;
         Ok(())
     }
 
     async fn on_initialized(&self, context: NotificationContext<RoleServer>) {
         if let Some(provider) = &self.inner.resource_provider {
             provider
-                .initialized(ResourceNotifier::new(context.peer.clone()))
+                .initialized(ResourceNotifier::new(
+                    context.peer.clone(),
+                    SessionId::from_parts(context.extensions.get::<axum::http::request::Parts>()),
+                ))
                 .await;
         }
         tracing::info!(
