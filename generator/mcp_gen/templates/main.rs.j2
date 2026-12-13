@@ -35,9 +35,6 @@ async fn main() -> anyhow::Result<()> {
 {% if extensions_configure_config %}
     extensions::configure_config(&mut config)?;
 {% endif %}
-    if std::env::args().any(|a| a == "--auth-login") {
-        return run_oauth_login(&config).await.map_err(Into::into);
-    }
 
     let custom_tools = extensions::build_custom_tools({% if extensions_take_config %}&config{% endif %});
 {% if extensions_have_contextual_tools %}
@@ -49,6 +46,15 @@ async fn main() -> anyhow::Result<()> {
 {% endif %}
 {% if extensions_have_auth %}
     let auth = extensions::build_auth_provider(&config)?;
+    // A custom provider only means "built-in auth is unused" when it returns
+    // Some; when it declines, the configured core auth (oauth2) still applies.
+    if auth.is_none() && std::env::args().any(|a| a == "--auth-login") {
+        return run_oauth_login(&config).await.map_err(Into::into);
+    }
+{% else %}
+    if std::env::args().any(|a| a == "--auth-login") {
+        return run_oauth_login(&config).await.map_err(Into::into);
+    }
 {% endif %}
 {% if extensions_have_prompts %}
     let prompts = extensions::build_prompts({% if extensions_prompts_take_config %}&config{% endif %});
