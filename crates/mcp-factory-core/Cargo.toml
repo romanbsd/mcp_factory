@@ -48,4 +48,4 @@ tokio-test.workspace = true
 tempfile.workspace = true
 assert-json-diff.workspace = true
 anyhow.workspace = true
-rmcp = { workspace = true, features = ["client", "transport-child-process"] }
+rmcp = { workspace = true, features = ["client", "transport-child-process", "transport-async-rw"] }

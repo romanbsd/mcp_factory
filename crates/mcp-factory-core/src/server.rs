@@ -1,15 +1,16 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use rmcp::handler::server::ServerHandler;
 use rmcp::model::{
-    CallToolRequestParams, CallToolResponse, CallToolResult, CompleteRequestParams, CompleteResult,
-    CompletionInfo, ContentBlock, GetPromptRequestParams, GetPromptResponse, GetPromptResult,
-    JsonObject, ListPromptsResult, ListResourceTemplatesResult, ListResourcesResult,
-    ListToolsResult, MetaObject, PaginatedRequestParams, PromptsCapability,
-    ReadResourceRequestParams, ReadResourceResponse, ReadResourceResult,
-    Reference as CompletionRef, Resource, ResourceContents, ResourceTemplate, ServerCapabilities,
-    ServerConfig, SubscribeRequestParams, Tool, ToolAnnotations, UnsubscribeRequestParams,
+    CallToolRequestParams, CallToolResponse, CallToolResult, CancelTaskParams, ClientCapabilities,
+    CompleteRequestParams, CompleteResult, CompletionInfo, ContentBlock, GetPromptRequestParams,
+    GetPromptResponse, GetPromptResult, GetTaskParams, GetTaskResult, JsonObject,
+    ListPromptsResult, ListResourceTemplatesResult, ListResourcesResult, ListToolsResult,
+    MetaObject, PaginatedRequestParams, PromptsCapability, ReadResourceRequestParams,
+    ReadResourceResponse, ReadResourceResult, Reference as CompletionRef, Resource,
+    ResourceContents, ResourceTemplate, ServerCapabilities, ServerConfig, SubscribeRequestParams,
+    Task, Tool, ToolAnnotations, UnsubscribeRequestParams, UpdateTaskParams,
 };
 use rmcp::service::{NotificationContext, RequestContext, RoleServer};
 use rmcp::ErrorData as McpError;
@@ -28,6 +29,7 @@ use crate::resources::{
     ResourceNotifier, ResourcePayload, ResourceProvider, ResourceRegistry, ResourceSpec, SessionId,
 };
 use crate::rest::RestProxyExecutor;
+use crate::tasks::{TaskExit, TaskManager, TaskMode, TaskSpec};
 use crate::tools::{ExecutionKind, ToolBody, ToolRegistry, ToolResult, ToolSpec};
 
 #[derive(Clone)]
@@ -50,6 +52,9 @@ struct McpProxyServerInner {
     graphql: GraphQLProxyExecutor,
     exposed_operations: HashSet<String>,
     tool_metadata: Vec<Tool>,
+    /// Task-eligible tools, keyed by name; empty when nothing opted in.
+    task_tools: HashMap<String, TaskSpec>,
+    tasks: TaskManager,
 }
 
 pub struct McpProxyServerBuilder {
@@ -69,6 +74,7 @@ pub struct McpProxyServerBuilder {
     /// against the latter so a misspelled assignment cannot fail open.
     assigned_tools: HashSet<String>,
     offered_tools: HashSet<String>,
+    task_tools: HashMap<String, TaskSpec>,
 }
 
 impl McpProxyServer {
@@ -216,13 +222,48 @@ impl McpProxyServer {
         Err(ProxyError::ToolNotFound(name.to_string()))
     }
 
+    /// Materialize a task and run the call in it.
+    ///
+    /// The task is durably observable before this returns, so the client can
+    /// poll as soon as it sees the handle.
+    fn spawn_task(
+        &self,
+        name: std::borrow::Cow<'static, str>,
+        args: Value,
+        context: RequestContext<RoleServer>,
+        spec: TaskSpec,
+    ) -> Task {
+        let server = self.clone();
+        self.inner.tasks.spawn(spec.options, move |task_context| {
+            Box::pin(async move {
+                let cancellation = crate::custom::task_cancellation(&task_context);
+                let tool_context =
+                    ToolContext::for_task(context, cancellation, task_context.clone());
+                match server
+                    .dispatch_by_name(&name, args, Some(&tool_context))
+                    .await
+                {
+                    Ok(result) => Ok(result_to_call(result, &name)),
+                    // A handler interrupted by tasks/cancel usually surfaces an
+                    // error; report the cancellation as such rather than as a
+                    // failure, which is what the client asked for.
+                    Err(_) if task_context.is_cancel_requested() => Err(TaskExit::Cancelled),
+                    Err(error) => Err(TaskExit::Error(error.into())),
+                }
+            })
+        })
+    }
+
     /// Capabilities for this registration set. Only providers that declare
     /// support get the matching flags.
     pub fn capabilities(&self) -> ServerCapabilities {
-        let mut capabilities = ServerCapabilities::builder()
+        let mut builder = ServerCapabilities::builder()
             .enable_tools()
-            .enable_resources()
-            .build();
+            .enable_resources();
+        if !self.inner.task_tools.is_empty() {
+            builder = builder.enable_tasks();
+        }
+        let mut capabilities = builder.build();
         if !self.inner.prompts.is_empty() {
             capabilities.prompts = Some(PromptsCapability::default());
         }
@@ -537,6 +578,7 @@ impl McpProxyServerBuilder {
             disabled_tools: HashSet::new(),
             assigned_tools: HashSet::new(),
             offered_tools: HashSet::new(),
+            task_tools: HashMap::new(),
         }
     }
 
@@ -686,6 +728,22 @@ impl McpProxyServerBuilder {
         self
     }
 
+    /// Make a registered tool eligible for SEP-2663 task-augmented calls.
+    ///
+    /// The capability is advertised only when at least one tool opts in, and
+    /// `build` rejects a name that is not registered, so a typo cannot silently
+    /// disable the feature.
+    pub fn task_tool(mut self, name: impl Into<String>, spec: TaskSpec) -> Self {
+        self.task_tools.insert(name.into(), spec);
+        self
+    }
+
+    /// Register several task-eligible tools at once.
+    pub fn task_tools(mut self, tools: impl IntoIterator<Item = (String, TaskSpec)>) -> Self {
+        self.task_tools.extend(tools);
+        self
+    }
+
     pub fn build(self) -> Result<McpProxyServer, ProxyError> {
         let mut unknown: Vec<_> = self
             .assigned_tools
@@ -737,6 +795,19 @@ impl McpProxyServerBuilder {
             }))
             .collect::<Result<Vec<_>, _>>()?;
         tool_metadata.sort_by(|a, b| a.name.cmp(&b.name));
+        let known: HashSet<&str> = tool_metadata.iter().map(|tool| &*tool.name).collect();
+        let mut task_tools: HashMap<String, TaskSpec> = HashMap::new();
+        for (name, spec) in self.task_tools {
+            if !spec.is_enabled() {
+                continue;
+            }
+            if !known.contains(name.as_str()) {
+                return Err(ProxyError::Config(format!(
+                    "task_tool names unknown tool {name:?}"
+                )));
+            }
+            task_tools.insert(name, spec);
+        }
         // One shared client so the connection pool / TLS setup is reused across
         // auth, REST, and GraphQL calls (reqwest::Client is Arc-backed).
         // A tool call is one attempt. Redirects can change the destination or
@@ -776,6 +847,8 @@ impl McpProxyServerBuilder {
                 exposed_operations,
                 tool_metadata,
                 custom_tools: self.custom_tools,
+                task_tools,
+                tasks: TaskManager::new(),
                 prompts: self.prompts,
                 resources: self.resources,
                 resource_provider: self.resource_provider,
@@ -828,6 +901,22 @@ impl ServerHandler for McpProxyServer {
             .and_then(|parts| parts.extensions.get::<crate::auth::HttpIdentity>())
             .map(|identity| self.with_request_auth(identity.auth.clone()));
         let server = scoped.as_ref().unwrap_or(self);
+        if let Some(spec) = server.inner.task_tools.get(request.name.as_ref()) {
+            let declared = context
+                .client_capabilities()
+                .is_some_and(|capabilities| capabilities.supports_tasks());
+            if spec.mode == TaskMode::Required && !declared {
+                return Err(McpError::missing_required_client_capability(
+                    ClientCapabilities::builder().enable_tasks().build(),
+                ));
+            }
+            if declared {
+                let task = server.spawn_task(request.name.clone(), args, context, spec.clone());
+                return Ok(CallToolResponse::Task(rmcp::model::CreateTaskResult::new(
+                    task,
+                )));
+            }
+        }
         let tool_context = ToolContext::new(context.clone());
         match server
             .dispatch_by_name(&request.name, args, Some(&tool_context))
@@ -836,6 +925,34 @@ impl ServerHandler for McpProxyServer {
             Ok(result) => Ok(result_to_call(result, &request.name).into()),
             Err(err) => Ok(CallToolResult::error(vec![ContentBlock::text(err.to_string())]).into()),
         }
+    }
+
+    async fn get_task(
+        &self,
+        request: GetTaskParams,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<GetTaskResult, McpError> {
+        Ok(GetTaskResult::new(
+            self.inner.tasks.get_task(&request.task_id)?,
+        ))
+    }
+
+    async fn update_task(
+        &self,
+        request: UpdateTaskParams,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<(), McpError> {
+        self.inner
+            .tasks
+            .update_task(&request.task_id, request.input_responses)
+    }
+
+    async fn cancel_task(
+        &self,
+        request: CancelTaskParams,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<(), McpError> {
+        self.inner.tasks.cancel_task(&request.task_id)
     }
 
     async fn complete(

@@ -3,6 +3,13 @@
 ## Unreleased
 
 ### Added
+
+- SEP-2663 task lifecycle: `McpProxyServerBuilder::task_tool`/`task_tools`,
+  `TaskSpec`/`TaskMode`, `tasks/get`/`tasks/update`/`tasks/cancel`, and
+  `ToolContext::task`/`report_status`. The tasks extension is advertised only
+  when a tool opts in.
+- Generator: `extensions::build_task_tools()` hook emits `.task_tools(...)` in
+  the generated builder chain.
 - Media-upload support: Google Discovery `mediaUpload.protocols.simple`
   methods now generate a tool that streams a file from a configured
   `MCP_FACTORY_MEDIA_ROOT`, with path-traversal, size, and content-type

@@ -307,3 +307,25 @@ def test_servers_without_a_custom_provider_keep_the_plain_login_check(
     assert "if std::env::args().any(|a| a == \"--auth-login\")" in main
     config = (tmp_path / "server" / "config.toml").read_text(encoding="utf-8")
     assert "cargo run -- --auth-login" in config
+
+
+def test_task_tools_hook_is_wired_into_the_builder(tmp_path: Path) -> None:
+    output = tmp_path / "server"
+    output.joinpath("src").mkdir(parents=True)
+    (output / "src" / "extensions.rs").write_text(
+        "pub fn build_task_tools(_config: &mcp_factory_core::ProxyConfig)\n"
+        "    -> Vec<(String, mcp_factory_core::tasks::TaskSpec)> { Vec::new() }\n",
+        encoding="utf-8",
+    )
+
+    main = _render_empty(output)
+
+    assert "extensions::build_task_tools(&config)" in main
+    assert ".task_tools(task_tools)" in main
+
+
+def test_servers_without_task_tools_do_not_reference_them(tmp_path: Path) -> None:
+    main = _render_empty(tmp_path / "server")
+
+    assert "build_task_tools" not in main
+    assert "task_tools" not in main

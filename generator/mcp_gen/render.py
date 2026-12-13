@@ -21,6 +21,7 @@ _EXTENSION_HOOKS = (
     "build_contextual_tools",
     "build_resource_provider",
     "build_completion_provider",
+    "build_task_tools",
 )
 
 
