@@ -924,7 +924,8 @@ impl ServerHandler for McpProxyServer {
             ))
             .into());
         };
-        let session = SessionId::from_parts(context.extensions.get::<axum::http::request::Parts>());
+        let session =
+            SessionId::for_subscription(context.extensions.get::<axum::http::request::Parts>())?;
         provider
             .subscribe(
                 &session,
@@ -943,19 +944,21 @@ impl ServerHandler for McpProxyServer {
         let Some(provider) = &self.inner.resource_provider else {
             return Ok(());
         };
-        let session = SessionId::from_parts(context.extensions.get::<axum::http::request::Parts>());
+        let session =
+            SessionId::for_subscription(context.extensions.get::<axum::http::request::Parts>())?;
         provider.unsubscribe(&session, &request.uri).await?;
         Ok(())
     }
 
     async fn on_initialized(&self, context: NotificationContext<RoleServer>) {
         if let Some(provider) = &self.inner.resource_provider {
-            provider
-                .initialized(ResourceNotifier::new(
-                    context.peer.clone(),
-                    SessionId::from_parts(context.extensions.get::<axum::http::request::Parts>()),
-                ))
-                .await;
+            if let Ok(session) =
+                SessionId::for_subscription(context.extensions.get::<axum::http::request::Parts>())
+            {
+                provider
+                    .initialized(ResourceNotifier::new(context.peer.clone(), session))
+                    .await;
+            }
         }
         tracing::info!(
             server = %self.inner.config.server_name,

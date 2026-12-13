@@ -118,14 +118,30 @@ impl SessionId {
         &self.0
     }
 
-    /// Derive the session from injected HTTP request parts. Stdio and stateless
-    /// requests share the `stdio` identity.
-    pub fn from_parts(parts: Option<&axum::http::request::Parts>) -> Self {
-        parts
-            .and_then(|parts| parts.headers.get("mcp-session-id"))
-            .and_then(|value| value.to_str().ok())
-            .map(Self::new)
-            .unwrap_or_else(Self::stdio)
+    /// Identity to use for a subscription request.
+    ///
+    /// Any HTTP request carries `http::request::Parts`, so the presence of
+    /// parts means "HTTP": a subscription then requires an `Mcp-Session-Id`.
+    /// Stateless HTTP (and a session-mode client that never initialized) gets a
+    /// clear error instead of silently sharing the stdio bucket. Transports
+    /// without parts (stdio) have exactly one session.
+    pub fn for_subscription(
+        parts: Option<&axum::http::request::Parts>,
+    ) -> Result<Self, ProxyError> {
+        match parts {
+            Some(parts) => parts
+                .headers
+                .get("mcp-session-id")
+                .and_then(|value| value.to_str().ok())
+                .filter(|value| !value.trim().is_empty())
+                .map(Self::new)
+                .ok_or_else(|| {
+                    ProxyError::Validation(
+                        "resource subscriptions require an Mcp-Session-Id".into(),
+                    )
+                }),
+            None => Ok(Self::stdio()),
+        }
     }
 }
 
@@ -217,14 +233,28 @@ mod tests {
     use super::*;
 
     #[test]
-    fn session_id_comes_from_the_http_header() {
-        let (parts, _) = axum::http::Request::builder()
-            .header("mcp-session-id", "abc-123")
+    fn subscriptions_need_a_session_on_http() {
+        let (with_header, _) = axum::http::Request::builder()
+            .header("mcp-session-id", "abc")
             .body(())
             .unwrap()
             .into_parts();
-        assert_eq!(SessionId::from_parts(Some(&parts)).as_str(), "abc-123");
-        assert_eq!(SessionId::from_parts(None).as_str(), "stdio");
+        assert_eq!(
+            SessionId::for_subscription(Some(&with_header))
+                .unwrap()
+                .as_str(),
+            "abc"
+        );
+
+        // Stateless HTTP: parts exist, the session header does not.
+        let (without_header, _) = axum::http::Request::builder()
+            .body(())
+            .unwrap()
+            .into_parts();
+        assert!(SessionId::for_subscription(Some(&without_header)).is_err());
+
+        // stdio has no parts and one implicit session.
+        assert_eq!(SessionId::for_subscription(None).unwrap().as_str(), "stdio");
     }
 
     #[test]
