@@ -2,7 +2,7 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use mcp_factory_core::chrono::Utc;
-use mcp_factory_core::{ProxyError, ReadOnlyToolInvoker, ToolBody, ToolResult};
+use mcp_factory_core::{OperationInvoker, ProxyError, ToolBody, ToolResult};
 use serde_json::{json, Map, Value};
 
 use super::registry;
@@ -21,12 +21,12 @@ struct ClientState {
 /// Google APIs behind a report are independent, and the wall-clock cost of a
 /// report is dominated by serial network latency, not any shared state.
 pub struct EvidenceClient<'a> {
-    invoker: &'a dyn ReadOnlyToolInvoker,
+    invoker: &'a dyn OperationInvoker,
     state: Mutex<ClientState>,
 }
 
 impl<'a> EvidenceClient<'a> {
-    pub fn new(invoker: &'a dyn ReadOnlyToolInvoker) -> Self {
+    pub fn new(invoker: &'a dyn OperationInvoker) -> Self {
         Self {
             invoker,
             state: Mutex::new(ClientState::default()),

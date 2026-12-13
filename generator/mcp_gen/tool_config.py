@@ -24,12 +24,12 @@ apps_getCollection = "Find an app by bundle ID ..."
 
 from __future__ import annotations
 
-import json
 import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
 
 from mcp_gen.models import GenerationResult, ParamBinding, glob_match
+from mcp_gen.resources import tool_index_json
 
 _KEYS = {
     "default_profiles",
@@ -264,7 +264,4 @@ def _refresh_tool_index(result: GenerationResult) -> None:
     """Keep the `meta://tools` index in step with overridden descriptions."""
     for resource in result.resources:
         if resource.uri.startswith("meta://tools"):
-            resource.content = json.dumps(
-                [{"name": tool.name, "description": tool.description} for tool in result.tools],
-                indent=2,
-            )
+            resource.content = tool_index_json(result.tools)

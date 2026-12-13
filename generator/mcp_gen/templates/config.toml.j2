@@ -37,7 +37,7 @@ compact_jsonapi = true
 # On a stdio server the browser login flow launches automatically on the first
 # tool call that needs a token (and refreshes silently after that). To log in
 # ahead of time (or for HTTP transport, where auto-login is disabled):
-{% if not extensions_have_auth %}
+{% if not has_build_auth_provider %}
 #   mcp-factory-auth login --config config.toml
 #   cargo run -- --auth-login
 {% endif %}

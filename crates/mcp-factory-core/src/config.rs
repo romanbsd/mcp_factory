@@ -217,10 +217,10 @@ impl ProxyConfig {
     }
 
     pub fn from_env() -> Result<Self, ProxyError> {
-        Self::default().apply_env_overrides()
+        Self::default().merge_env()
     }
 
-    fn apply_env_overrides(mut self) -> Result<Self, ProxyError> {
+    pub fn merge_env(mut self) -> Result<Self, ProxyError> {
         if let Ok(base_url) = env::var("MCP_FACTORY_BASE_URL") {
             self.base_url = base_url;
         }
@@ -233,16 +233,8 @@ impl ProxyConfig {
         if let Ok(path) = env::var("MCP_FACTORY_HTTP_PATH") {
             self.http_path = path;
         }
-        if let Ok(value) = env::var("MCP_FACTORY_HTTP_STATELESS") {
-            self.http_stateless = match value.trim().to_ascii_lowercase().as_str() {
-                "1" | "true" | "yes" => true,
-                "0" | "false" | "no" | "" => false,
-                _ => {
-                    return Err(ProxyError::Config(
-                        "invalid MCP_FACTORY_HTTP_STATELESS boolean".into(),
-                    ))
-                }
-            };
+        if let Some(stateless) = env_bool("MCP_FACTORY_HTTP_STATELESS")? {
+            self.http_stateless = stateless;
         }
         if let Ok(timeout) = env::var("MCP_FACTORY_TIMEOUT") {
             self.timeout_secs = timeout.parse().map_err(|_| {
@@ -254,16 +246,8 @@ impl ProxyConfig {
         {
             self.media_root = Some(PathBuf::from(media_root));
         }
-        if let Ok(compact) = env::var("MCP_FACTORY_COMPACT_JSONAPI") {
-            self.compact_jsonapi = Some(match compact.trim().to_ascii_lowercase().as_str() {
-                "1" | "true" | "yes" => true,
-                "0" | "false" | "no" | "" => false,
-                _ => {
-                    return Err(ProxyError::Config(format!(
-                        "invalid MCP_FACTORY_COMPACT_JSONAPI: {compact}"
-                    )))
-                }
-            });
+        if let Some(compact) = env_bool("MCP_FACTORY_COMPACT_JSONAPI")? {
+            self.compact_jsonapi = Some(compact);
         }
         if let Ok(profiles) = env::var("MCP_FACTORY_PROFILES") {
             let profiles: Vec<String> = profiles
@@ -279,17 +263,9 @@ impl ProxyConfig {
             }
         }
         if matches!(self.auth, AuthConfig::Auto) {
-            if env::var("MCP_FACTORY_BEARER_TOKEN")
-                .ok()
-                .filter(|v| !v.is_empty())
-                .is_some()
-            {
+            if env_set("MCP_FACTORY_BEARER_TOKEN") {
                 self.auth = AuthConfig::bearer();
-            } else if env::var("MCP_FACTORY_API_KEY")
-                .ok()
-                .filter(|v| !v.is_empty())
-                .is_some()
-            {
+            } else if env_set("MCP_FACTORY_API_KEY") {
                 self.auth = AuthConfig::api_key_header("X-API-Key");
             }
         }
@@ -332,12 +308,24 @@ impl ProxyConfig {
             }
             None => defaults,
         };
-        config.apply_env_overrides()
+        config.merge_env()
     }
+}
 
-    pub fn merge_env(self) -> Result<Self, ProxyError> {
-        self.apply_env_overrides()
+/// A boolean env knob: unset is `None`; blank counts as false.
+fn env_bool(name: &str) -> Result<Option<bool>, ProxyError> {
+    let Ok(value) = env::var(name) else {
+        return Ok(None);
+    };
+    match value.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" => Ok(Some(true)),
+        "0" | "false" | "no" | "" => Ok(Some(false)),
+        _ => Err(ProxyError::Config(format!("invalid {name}: {value}"))),
     }
+}
+
+fn env_set(name: &str) -> bool {
+    env::var(name).is_ok_and(|value| !value.is_empty())
 }
 
 fn inherit_auth_defaults(defaults: &toml::Table, file: &mut toml::Table) {
@@ -421,18 +409,13 @@ mod tests {
             toml::from_str("base_url = 'https://example.com'\nhttp_stateless = true").unwrap();
         assert!(config.http_stateless);
         temp_env::with_var("MCP_FACTORY_HTTP_STATELESS", Some("TRUE"), || {
-            assert!(
-                ProxyConfig::default()
-                    .apply_env_overrides()
-                    .unwrap()
-                    .http_stateless
-            );
+            assert!(ProxyConfig::default().merge_env().unwrap().http_stateless);
         });
         temp_env::with_var("MCP_FACTORY_HTTP_STATELESS", Some("false"), || {
-            assert!(!config.clone().apply_env_overrides().unwrap().http_stateless);
+            assert!(!config.clone().merge_env().unwrap().http_stateless);
         });
         temp_env::with_var("MCP_FACTORY_HTTP_STATELESS", Some("maybe"), || {
-            assert!(ProxyConfig::default().apply_env_overrides().is_err());
+            assert!(ProxyConfig::default().merge_env().is_err());
         });
     }
     #[test]

@@ -4,14 +4,7 @@ struct Capture(Mutex<Vec<(String, Value)>>);
 #[async_trait]
 impl OperationInvoker for Capture {
     async fn invoke_read_only(&self, name: &str, args: Value) -> Result<ToolResult, ProxyError> {
-        let spec = crate::tools::operation_catalog()
-            .iter()
-            .find(|o| o.name == name)
-            .unwrap();
-        jsonschema::validator_for(&(spec.build)().input_schema)
-            .unwrap()
-            .validate(&args)
-            .unwrap();
+        crate::extensions::assert_generated_read_only(name, &args);
         self.0.lock().unwrap().push((name.into(), args));
         Ok(ToolResult::text("{}").with_structured(Some(json!({}))))
     }

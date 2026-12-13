@@ -5,6 +5,14 @@ import json
 from mcp_gen.models import ResourceSpec, ToolSpec
 
 
+def tool_index_json(tools: list[ToolSpec]) -> str:
+    """The `meta://tools` payload: every tool's name and description."""
+    return json.dumps(
+        [{"name": tool.name, "description": tool.description} for tool in tools],
+        indent=2,
+    )
+
+
 def build_embedded_resources(
     tools: list[ToolSpec],
     *,
@@ -30,9 +38,6 @@ def build_embedded_resources(
             name=tool_index_name,
             description="Generated tool index",
             mime_type="application/json",
-            content=json.dumps(
-                [{"name": tool.name, "description": tool.description} for tool in tools],
-                indent=2,
-            ),
+            content=tool_index_json(tools),
         ),
     ]

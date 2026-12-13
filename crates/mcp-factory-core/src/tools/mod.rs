@@ -63,6 +63,18 @@ impl ToolResult {
         self
     }
 
+    /// The result as JSON: `structured` if present, else the text body parsed
+    /// as JSON. `None` for binary or non-JSON bodies.
+    pub fn json(self) -> Option<Value> {
+        if self.structured.is_some() {
+            return self.structured;
+        }
+        match self.body {
+            ToolBody::Text(text) => serde_json::from_str(&text).ok(),
+            ToolBody::Binary { .. } => None,
+        }
+    }
+
     /// Flatten to a string (binary → base64). Used where a plain string is
     /// expected, e.g. the `invoke_tool` test helper.
     pub fn into_text(self) -> String {

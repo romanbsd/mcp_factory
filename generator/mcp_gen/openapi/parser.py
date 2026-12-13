@@ -9,6 +9,7 @@ import yaml
 from prance import ResolvingParser
 
 from mcp_gen.models import (
+    READ_ONLY_METHODS,
     GenerationResult,
     glob_match,
     ParamBinding,
@@ -16,6 +17,7 @@ from mcp_gen.models import (
     ToolSpec,
     sanitize_tool_name,
     unique_name,
+    verb_annotations,
 )
 from mcp_gen.resources import build_embedded_resources
 
@@ -257,19 +259,6 @@ def _response_schema(operation: dict[str, Any]) -> dict[str, Any] | None:
     return None
 
 
-def _verb_annotations(method: str) -> dict[str, bool]:
-    """Map an HTTP verb to MCP behavioral hints (read-only/idempotent/etc.)."""
-    m = method.upper()
-    return {
-        "read_only": m in {"GET", "HEAD", "OPTIONS"},
-        "idempotent": m in {"GET", "HEAD", "OPTIONS", "PUT", "DELETE"},
-        "destructive": m == "DELETE",
-        # Proxying an external API is inherently an open-world interaction.
-        "open_world": True,
-    }
-
-
-_READ_ONLY_METHODS = frozenset({"get", "head", "options"})
 _ARGUMENT_NAME = re.compile(r"[A-Za-z0-9_.-]{1,64}")
 
 
@@ -381,7 +370,7 @@ def _build_tool_spec(
     )
     schema_parts.extend(body_schema_parts)
 
-    annotations = _verb_annotations(method)
+    annotations = verb_annotations(method)
     if "x-mcp-destructive" in operation:
         destructive = operation["x-mcp-destructive"]
         if not isinstance(destructive, bool):
@@ -434,7 +423,7 @@ def parse_openapi(
                 continue
             if tags and not tags.intersection(operation.get("tags", [])):
                 continue
-            if read_only and method not in _READ_ONLY_METHODS:
+            if read_only and method.upper() not in READ_ONLY_METHODS:
                 continue
             if operations is not None:
                 operation_id = operation.get("operationId") or ""

@@ -7,6 +7,24 @@ from typing import Any, Literal
 _TOOL_NAME_RE = re.compile(r"[^A-Za-z0-9_-]+")
 
 
+READ_ONLY_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
+
+
+def verb_annotations(method: str, *, read_only: bool | None = None) -> dict[str, bool]:
+    """MCP behavioral hints for an HTTP verb. `read_only` overrides the verb
+    default for retrieval-style POSTs; read-only calls are also idempotent."""
+    m = method.upper()
+    if read_only is None:
+        read_only = m in READ_ONLY_METHODS
+    return {
+        "read_only": read_only,
+        "idempotent": read_only or m in {"PUT", "DELETE"},
+        "destructive": m == "DELETE",
+        # Proxying an external API is inherently an open-world interaction.
+        "open_world": True,
+    }
+
+
 def sanitize_tool_name(name: str) -> str:
     """Coerce a raw operationId/field name into an MCP-safe tool name."""
     cleaned = _TOOL_NAME_RE.sub("_", name).strip("_")

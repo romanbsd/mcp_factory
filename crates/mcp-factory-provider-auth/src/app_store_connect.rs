@@ -143,10 +143,6 @@ impl AuthProvider for AppStoreConnectAuthProvider {
     ) -> Result<RequestBuilder, ProxyError> {
         Ok(request.bearer_auth(self.token_at(unix_now()?)?))
     }
-
-    fn api_key_query(&self) -> Option<(String, String)> {
-        None
-    }
 }
 
 #[cfg(test)]

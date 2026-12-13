@@ -8,11 +8,7 @@ fn state(args: Value, bytes: &[u8]) -> Result<QueryState, ToolResult> {
     state.consume(file)?;
     Ok(state)
 }
-fn gzip(bytes: &[u8]) -> Vec<u8> {
-    let mut z = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
-    z.write_all(bytes).unwrap();
-    z.finish().unwrap()
-}
+use crate::extensions::test_support::gzip;
 #[test]
 fn exact_filtered_grouped_sums() {
     let s = state(

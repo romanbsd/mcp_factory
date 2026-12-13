@@ -147,16 +147,13 @@ fn json_of(result: ToolResult, stage: &str) -> Result<Value, ToolResult> {
             json!({"upstream": result.structured, "message": result.into_text()}),
         ));
     }
-    match result.structured {
-        Some(value) => Ok(value),
-        None => serde_json::from_str(&result.into_text()).map_err(|_| {
-            failure(
-                stage,
-                "App Store Connect returned a non-JSON response",
-                Value::Null,
-            )
-        }),
-    }
+    result.json().ok_or_else(|| {
+        failure(
+            stage,
+            "App Store Connect returned a non-JSON response",
+            Value::Null,
+        )
+    })
 }
 
 /// A tool-level error that names the failed stage.

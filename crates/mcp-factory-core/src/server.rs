@@ -630,39 +630,37 @@ impl McpProxyServerBuilder {
         Ok(self)
     }
 
-    pub fn contextual_tools(mut self, tools: &[ContextualToolSpec]) -> Result<Self, ProxyError> {
+    /// Record offered names, drop disabled tools, and reject names already
+    /// taken by generated tools.
+    fn admit_custom<'a, T>(
+        &mut self,
+        tools: &'a [T],
+        name: impl Fn(&T) -> &str,
+    ) -> Result<impl Iterator<Item = &'a T>, ProxyError> {
         self.offered_tools
-            .extend(tools.iter().map(|tool| tool.name.clone()));
+            .extend(tools.iter().map(|tool| name(tool).to_string()));
         let tools: Vec<_> = tools
             .iter()
-            .filter(|tool| !self.disabled_tools.contains(&tool.name))
+            .filter(|tool| !self.disabled_tools.contains(name(tool)))
             .collect();
         if let Some(duplicate) = tools
             .iter()
-            .find(|tool| self.tools.get(&tool.name).is_some())
+            .find(|tool| self.tools.get(name(tool)).is_some())
         {
-            return Err(ProxyError::DuplicateTool(duplicate.name.clone()));
+            return Err(ProxyError::DuplicateTool(name(duplicate).to_string()));
         }
-        self.custom_tools
-            .register_contextual_many(tools.into_iter().cloned())?;
+        Ok(tools.into_iter())
+    }
+
+    pub fn contextual_tools(mut self, tools: &[ContextualToolSpec]) -> Result<Self, ProxyError> {
+        let tools = self.admit_custom(tools, |tool| &tool.name)?;
+        self.custom_tools.register_contextual_many(tools.cloned())?;
         Ok(self)
     }
 
     pub fn custom_tools(mut self, tools: &[CustomToolSpec]) -> Result<Self, ProxyError> {
-        self.offered_tools
-            .extend(tools.iter().map(|tool| tool.name.clone()));
-        let tools: Vec<_> = tools
-            .iter()
-            .filter(|tool| !self.disabled_tools.contains(&tool.name))
-            .collect();
-        if let Some(duplicate) = tools
-            .iter()
-            .find(|tool| self.tools.get(&tool.name).is_some())
-        {
-            return Err(ProxyError::DuplicateTool(duplicate.name.clone()));
-        }
-        self.custom_tools
-            .register_many(tools.into_iter().cloned())?;
+        let tools = self.admit_custom(tools, |tool| &tool.name)?;
+        self.custom_tools.register_many(tools.cloned())?;
         Ok(self)
     }
 
@@ -721,12 +719,22 @@ impl McpProxyServerBuilder {
                 self.operations.ensure_schema(name)?;
                 tool_spec_to_rmcp(spec)
             }))
-            .chain(self.custom_tools.iter().map(custom_tool_spec_to_rmcp))
-            .chain(
-                self.custom_tools
-                    .iter_contextual()
-                    .map(contextual_tool_spec_to_rmcp),
-            )
+            .chain(self.custom_tools.iter().map(|spec| {
+                metadata_to_rmcp(
+                    &spec.name,
+                    &spec.description,
+                    &spec.input_schema,
+                    &spec.hints,
+                )
+            }))
+            .chain(self.custom_tools.iter_contextual().map(|spec| {
+                metadata_to_rmcp(
+                    &spec.name,
+                    &spec.description,
+                    &spec.input_schema,
+                    &spec.hints,
+                )
+            }))
             .collect::<Result<Vec<_>, _>>()?;
         tool_metadata.sort_by(|a, b| a.name.cmp(&b.name));
         // One shared client so the connection pool / TLS setup is reused across
@@ -1011,24 +1019,6 @@ fn body_to_content(body: ToolBody, tool_name: &str) -> ContentBlock {
 }
 
 fn tool_spec_to_rmcp(spec: &ToolSpec) -> Result<Tool, ProxyError> {
-    metadata_to_rmcp(
-        &spec.name,
-        &spec.description,
-        &spec.input_schema,
-        &spec.hints,
-    )
-}
-
-fn custom_tool_spec_to_rmcp(spec: &CustomToolSpec) -> Result<Tool, ProxyError> {
-    metadata_to_rmcp(
-        &spec.name,
-        &spec.description,
-        &spec.input_schema,
-        &spec.hints,
-    )
-}
-
-fn contextual_tool_spec_to_rmcp(spec: &ContextualToolSpec) -> Result<Tool, ProxyError> {
     metadata_to_rmcp(
         &spec.name,
         &spec.description,

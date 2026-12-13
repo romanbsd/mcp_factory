@@ -1,16 +1,18 @@
+mod extensions;
 mod resources;
 mod tools;
 
-use mcp_factory_core::{McpProxyServer, ProxyConfig};
+use mcp_factory_core::{run_oauth_login, McpProxyServer, ProxyConfig};
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    let mut config = if std::path::Path::new("config.toml").exists() {
-        ProxyConfig::load("config.toml")?
-    } else {
-        ProxyConfig::default()
-    };
-    config = config.merge_env()?;
+    let mut config = ProxyConfig::load_runtime(ProxyConfig {
+        base_url: "http://127.0.0.1:8080/graphql".to_string(),
+        server_name: "graphql-mcp".to_string(),
+        server_version: env!("CARGO_PKG_VERSION").to_string(),
+        transport: "stdio".parse().unwrap_or_default(),
+        ..ProxyConfig::default()
+    })?;
     if config.base_url.is_empty() {
         config.base_url = "http://127.0.0.1:8080/graphql".to_string();
     }
@@ -18,13 +20,20 @@ async fn main() -> anyhow::Result<()> {
         config.server_name = "graphql-mcp".to_string();
     }
 
-    let tools = tools::build_tools();
+
+    let custom_tools = extensions::build_custom_tools(&config);
     let resources = resources::build_resources();
+    if std::env::args().any(|a| a == "--auth-login") {
+        return run_oauth_login(&config).await.map_err(Into::into);
+    }
     let server = McpProxyServer::builder(config)
-        .tools(&tools)?
+        .operation_catalog(tools::operation_catalog())?
+        .custom_tools(&custom_tools)?
         .resources(&resources)?
         .build()?;
 
+    drop(custom_tools);
+    drop(resources);
     server.run().await?;
     Ok(())
 }

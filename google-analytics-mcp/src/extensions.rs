@@ -482,18 +482,14 @@ async fn invoke(invoker: &dyn OperationInvoker, operation: &str, args: Value) ->
         }
         Ok(result) => match result {
             Ok(result) if !result.is_error => {
-                let value = result
-                    .structured
-                    .clone()
-                    .or_else(|| serde_json::from_str(&result.into_text()).ok())
-                    .unwrap_or(Value::Null);
+                let value = result.json().unwrap_or(Value::Null);
                 if !value.is_object() {
                     return json!({"status":"unavailable","operation":operation,"error":"Upstream response was not a JSON object"});
                 }
                 json!({"status":"complete","operation":operation,"data":value})
             }
-            Ok(result) => {
-                let upstream = result.structured.clone();
+            Ok(mut result) => {
+                let upstream = result.structured.take();
                 let text = result.into_text();
                 let upstream = upstream
                     .or_else(|| serde_json::from_str(&text).ok())
@@ -917,6 +913,21 @@ impl CustomToolHandler for Handler {
     }
 }
 
+/// Test check: `name` is a generated read-only operation and `args` match its schema.
+#[cfg(test)]
+pub(crate) fn assert_generated_read_only(name: &str, args: &Value) {
+    let descriptor = crate::tools::operation_catalog()
+        .iter()
+        .find(|o| o.name == name)
+        .unwrap_or_else(|| panic!("unknown generated operation: {name}"));
+    let tool = (descriptor.build)();
+    assert_eq!(tool.hints.read_only, Some(true), "{name}");
+    jsonschema::validator_for(&tool.input_schema)
+        .unwrap()
+        .validate(args)
+        .unwrap_or_else(|e| panic!("{name}: {e}"));
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -929,16 +940,7 @@ mod tests {
             name: &str,
             args: Value,
         ) -> Result<ToolResult, ProxyError> {
-            let descriptor = crate::tools::operation_catalog()
-                .iter()
-                .find(|o| o.name == name)
-                .expect("generated dependency");
-            let tool = (descriptor.build)();
-            assert_eq!(tool.hints.read_only, Some(true));
-            jsonschema::validator_for(&tool.input_schema)
-                .unwrap()
-                .validate(&args)
-                .unwrap();
+            assert_generated_read_only(name, &args);
             self.0.lock().unwrap().push((name.into(), args));
             Ok(ToolResult::text("{}").with_structured(Some(json!({"dimensionHeaders":[{"name":"eventName"}],"metricHeaders":[{"name":"eventCount","type":"TYPE_INTEGER"}],"rows":[{"dimensionValues":[{"value":"purchase"}],"metricValues":[{"value":"3"}]}],"rowCount":8,"metadata":{"subjectToThresholding":true}}))))
         }
@@ -1210,16 +1212,7 @@ mod generated_contracts {
             name: &str,
             args: Value,
         ) -> Result<ToolResult, ProxyError> {
-            let descriptor = crate::tools::operation_catalog()
-                .iter()
-                .find(|o| o.name == name)
-                .expect("generated dependency exists");
-            let operation = (descriptor.build)();
-            assert_eq!(operation.hints.read_only, Some(true), "{name}");
-            jsonschema::validator_for(&operation.input_schema)
-                .unwrap()
-                .validate(&args)
-                .unwrap_or_else(|e| panic!("{name}: {e}"));
+            assert_generated_read_only(name, &args);
             Ok(ToolResult::text("{}").with_structured(Some(json!({}))))
         }
     }

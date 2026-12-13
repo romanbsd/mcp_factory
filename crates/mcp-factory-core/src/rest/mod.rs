@@ -196,16 +196,16 @@ impl RestProxyExecutor {
             .unwrap_or("application/json");
         if let Some(media) = &operation.media {
             request = attach_media_body(request, media, args, self.media_root.as_deref()).await?;
-        } else if operation.raw_body {
-            if let Some(body) = args.as_object().and_then(|obj| obj.get("body")) {
-                request = apply_body(request, content_type, body);
-            } else {
-                request = apply_empty_body(request, &operation.method);
-            }
-        } else if let Some(body) = build_body(operation, args)? {
-            request = apply_body(request, content_type, &body);
         } else {
-            request = apply_empty_body(request, &operation.method);
+            let body = if operation.raw_body {
+                args.get("body").map(std::borrow::Cow::Borrowed)
+            } else {
+                build_body(operation, args)?.map(std::borrow::Cow::Owned)
+            };
+            request = match body {
+                Some(body) => apply_body(request, content_type, &body),
+                None => apply_empty_body(request, &operation.method),
+            };
         }
 
         Ok(request.send().await?)
@@ -225,7 +225,8 @@ impl RestProxyExecutor {
         // Raw binary/report responses share the workflow transfer budget.
         // JSON control-plane requests stay outside it: uploads hold a permit
         // while reserving/committing/reconciling through those operations.
-        let transfer_permit = if !is_texty(&content_type) {
+        let texty = is_texty(&content_type);
+        let transfer_permit = if !texty {
             Some(
                 crate::shared_transfer_budget()
                     .acquire_owned()
@@ -256,17 +257,13 @@ impl RestProxyExecutor {
         // fails with a confusing "trailing characters" JSON error. Report it as
         // an empty object, same as an empty-bodied 200.
         if status == reqwest::StatusCode::NO_CONTENT {
-            return Ok(ToolResult {
-                structured: Some(Value::Object(Map::new())),
-                meta,
-                ..ToolResult::text("{}".to_string())
-            });
+            return Ok(empty_object(meta));
         }
 
         // Text passes through as a string (`.text()` honors the declared
         // charset); non-text is handed back as raw bytes so the server can wrap
         // it in a proper binary/image MCP content block instead of mangling it.
-        let body = if is_texty(&content_type) {
+        let body = if texty {
             let mut text = read_limited_text(response).await?;
             // JSON objects also ride along as `structuredContent` so clients can
             // read fields directly. MCP requires structuredContent to be an
@@ -277,11 +274,7 @@ impl RestProxyExecutor {
             // instead of "{}" — treat that as an empty object rather than a JSON
             // parse failure.
             if is_json && text.trim().is_empty() {
-                ToolResult {
-                    structured: Some(Value::Object(Map::new())),
-                    meta,
-                    ..ToolResult::text("{}".to_string())
-                }
+                empty_object(meta)
             } else {
                 let mut structured = if is_json {
                     serde_json::from_str::<Value>(&text)
@@ -335,6 +328,15 @@ impl RestProxyExecutor {
             }
         };
         Ok(body)
+    }
+}
+
+/// `{}` as both text and structuredContent, for empty JSON successes.
+fn empty_object(meta: Map<String, Value>) -> ToolResult {
+    ToolResult {
+        structured: Some(Value::Object(Map::new())),
+        meta,
+        ..ToolResult::text("{}")
     }
 }
 
@@ -1182,12 +1184,7 @@ mod tests {
         assert_eq!(url, "https://reports.example.com/v1/apps/org.example.app");
     }
 
-    fn gzip(bytes: &[u8]) -> Vec<u8> {
-        use std::io::Write;
-        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
-        encoder.write_all(bytes).unwrap();
-        encoder.finish().unwrap()
-    }
+    use crate::transfers::tests::gzip;
 
     #[test]
     fn gunzip_text_decodes_gzip_typed_utf8_only() {

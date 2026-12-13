@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
-from typing import Literal
+from typing import Annotated, Literal
 
 import typer
 import yaml
@@ -71,6 +71,13 @@ def detect_kind(path: Path) -> Literal["openapi", "graphql", "google_discovery"]
     raise typer.BadParameter(f"could not detect schema kind for {path}")
 
 
+def _csv(value: str | None) -> set[str] | None:
+    return {item.strip() for item in value.split(",") if item.strip()} if value else None
+
+
+_CURATED_KINDS = {"openapi", "google_discovery"}
+
+
 def _parse_schema(
     input: Path,
     *,
@@ -82,18 +89,16 @@ def _parse_schema(
     output_schema: bool = True,
     tool_config: Path | None = None,
 ):
-    schema_kind = kind or detect_kind(input)
-    tag_set = {tag.strip() for tag in tags.split(",") if tag.strip()} if tags else None
-    operation_set = (
-        {op.strip() for op in operations.split(",") if op.strip()} if operations else None
-    )
+    schema_kind = (kind or detect_kind(input)).replace("-", "_")
+    tag_set = _csv(tags)
+    operation_set = _csv(operations)
     if operations is not None and not operation_set:
         raise typer.BadParameter("--operations needs at least one operationId")
-    if operation_set and schema_kind not in {"openapi", "google_discovery", "google-discovery"}:
+    if operation_set and schema_kind not in _CURATED_KINDS:
         raise typer.BadParameter("--operations is only supported for OpenAPI or Google Discovery schemas")
     curation = None
     if tool_config is not None:
-        if schema_kind not in {"openapi", "google_discovery", "google-discovery"}:
+        if schema_kind not in _CURATED_KINDS:
             raise typer.BadParameter("--tool-config is only supported for OpenAPI or Google Discovery schemas")
         if operation_set:
             raise typer.BadParameter("use either --operations or --tool-config, not both")
@@ -103,8 +108,8 @@ def _parse_schema(
             raise typer.BadParameter(str(error)) from error
         operation_set = curation.operation_patterns
 
-    if schema_kind == "openapi":
-        try:
+    try:
+        if schema_kind == "openapi":
             result = parse_openapi(
                 input,
                 include_deprecated=include_deprecated,
@@ -112,72 +117,86 @@ def _parse_schema(
                 operations=operation_set,
                 read_only=read_only,
             )
-        except UnknownOperationError as error:
-            raise typer.BadParameter(str(error)) from error
-    elif schema_kind == "graphql":
-        result = parse_graphql(input, read_only=read_only)
-    elif schema_kind in {"google_discovery", "google-discovery"}:
-        try:
+        elif schema_kind == "graphql":
+            result = parse_graphql(input, read_only=read_only)
+        elif schema_kind == "google_discovery":
             result = parse_google_discovery(input, tags=tag_set, read_only=read_only, operations=operation_set)
-        except UnknownOperationError as error:
-            raise typer.BadParameter(str(error)) from error
-    else:
-        raise typer.BadParameter(f"unsupported kind: {schema_kind}")
-
-    if curation is not None:
-        try:
+        else:
+            raise typer.BadParameter(f"unsupported kind: {kind}")
+        if curation is not None:
             apply_tool_config(result, curation)
-        except ToolConfigError as error:
-            raise typer.BadParameter(str(error)) from error
+    except (UnknownOperationError, ToolConfigError) as error:
+        raise typer.BadParameter(str(error)) from error
     if not output_schema:
         for tool in result.tools:
             tool.output_schema = None
     return result
 
 
-@app.command("generate")
-def generate(
-    input: Path = typer.Option(..., "--input", "-i", exists=True, dir_okay=False, readable=True),
-    output: Path = typer.Option(..., "--output", "-o", file_okay=False),
-    kind: str | None = typer.Option(None, "--kind", help="openapi, google-discovery, or graphql"),
-    base_url: str | None = typer.Option(
-        None, "--base-url", help="Upstream base URL (default: OpenAPI servers[0].url)"
-    ),
-    name: str = typer.Option("generated-mcp", "--name"),
-    transport: str = typer.Option("stdio", "--transport", help="stdio, http, or both"),
-    core_path: str | None = typer.Option(
-        None,
+# Options shared by generate, compose and package.
+Input = Annotated[Path, typer.Option("--input", "-i", exists=True, dir_okay=False, readable=True)]
+Kind = Annotated[str | None, typer.Option("--kind", help="openapi, google-discovery, or graphql")]
+BaseUrl = Annotated[
+    str | None, typer.Option("--base-url", help="Upstream base URL (default: OpenAPI servers[0].url)")
+]
+Name = Annotated[str, typer.Option("--name")]
+Transport = Annotated[str, typer.Option("--transport", help="stdio, http, or both")]
+CorePath = Annotated[
+    str | None,
+    typer.Option(
         "--core-path",
         help="Override path to mcp-factory-core (default: auto-detected from mcp-gen install)",
     ),
-    include_deprecated: bool = typer.Option(False, "--include-deprecated"),
-    tags: str | None = typer.Option(None, "--tags", help="Comma-separated OpenAPI tags filter"),
-    operations: str | None = typer.Option(
-        None,
+]
+IncludeDeprecated = Annotated[bool, typer.Option("--include-deprecated")]
+Tags = Annotated[str | None, typer.Option("--tags", help="Comma-separated OpenAPI tags filter")]
+Operations = Annotated[
+    str | None,
+    typer.Option(
         "--operations",
         help="Comma-separated OpenAPI operationIds or Google Discovery method IDs (* and ? wildcards allowed)",
     ),
-    tool_config: Path | None = typer.Option(
-        None,
+]
+ToolConfig = Annotated[
+    Path | None,
+    typer.Option(
         "--tool-config",
         exists=True,
         dir_okay=False,
         readable=True,
         help="TOML with tool profiles, description overrides and pagination cursor",
     ),
-    read_only: bool = typer.Option(
-        False, "--read-only", help="Only generate non-mutating tools"
-    ),
-    output_schema: bool = typer.Option(
-        True,
+]
+ReadOnly = Annotated[bool, typer.Option("--read-only", help="Only generate non-mutating tools")]
+OutputSchema = Annotated[
+    bool,
+    typer.Option(
         "--output-schema/--no-output-schema",
         help="Emit response schemas as MCP outputSchema (can be very large)",
     ),
-    compact_jsonapi: bool = typer.Option(
-        False,
-        "--compact-jsonapi",
-        help="Strip JSON:API links and minify JSON responses at runtime",
-    ),
+]
+CompactJsonapi = Annotated[
+    bool,
+    typer.Option("--compact-jsonapi", help="Strip JSON:API links and minify JSON responses at runtime"),
+]
+
+
+@app.command("generate")
+def generate(
+    input: Input,
+    output: Annotated[Path, typer.Option("--output", "-o", file_okay=False)],
+    kind: Kind = None,
+    base_url: BaseUrl = None,
+    name: Name = "generated-mcp",
+    transport: Transport = "stdio",
+    core_path: CorePath = None,
+    include_deprecated: IncludeDeprecated = False,
+    tags: Tags = None,
+    operations: Operations = None,
+    tool_config: ToolConfig = None,
+    read_only: ReadOnly = False,
+    output_schema: OutputSchema = True,
+    compact_jsonapi: CompactJsonapi = False,
 ) -> None:
     """Generate a Rust MCP proxy crate from an OpenAPI, Google Discovery, or GraphQL schema."""
     _validate_transport(transport)
@@ -206,45 +225,34 @@ def generate(
 
 @app.command("compose")
 def compose(
-    inputs: list[Path] = typer.Option(
-        ..., "--input", "-i", exists=True, dir_okay=False, readable=True
-    ),
-    output: Path = typer.Option(..., "--output", "-o", file_okay=False),
-    base_url: str | None = typer.Option(
-        None,
-        "--base-url",
-        help="Shared upstream base URL for relative operations",
-    ),
-    name: str = typer.Option("generated-mcp", "--name"),
-    transport: str = typer.Option("stdio", "--transport", help="stdio, http, or both"),
-    core_path: str | None = typer.Option(
-        None,
-        "--core-path",
-        help="Override path to mcp-factory-core (default: auto-detected from mcp-gen install)",
-    ),
-    config: Path | None = typer.Option(
-        None,
-        "--config",
-        exists=True,
-        dir_okay=False,
-        readable=True,
-        help="Use an existing config.toml instead of the generated default",
-    ),
-    include_deprecated: bool = typer.Option(False, "--include-deprecated"),
-    tags: str | None = typer.Option(None, "--tags", help="Comma-separated schema tags filter"),
-    read_only: bool = typer.Option(
-        False, "--read-only", help="Only generate non-mutating tools"
-    ),
-    output_schema: bool = typer.Option(
-        True,
-        "--output-schema/--no-output-schema",
-        help="Emit response schemas as MCP outputSchema (can be very large)",
-    ),
-    compact_jsonapi: bool = typer.Option(
-        False,
-        "--compact-jsonapi",
-        help="Strip JSON:API links and minify JSON responses at runtime",
-    ),
+    inputs: Annotated[
+        list[Path], typer.Option("--input", "-i", exists=True, dir_okay=False, readable=True)
+    ],
+    output: Annotated[Path, typer.Option("--output", "-o", file_okay=False)],
+    base_url: Annotated[
+        str | None,
+        typer.Option("--base-url", help="Shared upstream base URL for relative operations"),
+    ] = None,
+    name: Name = "generated-mcp",
+    transport: Transport = "stdio",
+    core_path: CorePath = None,
+    config: Annotated[
+        Path | None,
+        typer.Option(
+            "--config",
+            exists=True,
+            dir_okay=False,
+            readable=True,
+            help="Use an existing config.toml instead of the generated default",
+        ),
+    ] = None,
+    include_deprecated: IncludeDeprecated = False,
+    tags: Annotated[
+        str | None, typer.Option("--tags", help="Comma-separated schema tags filter")
+    ] = None,
+    read_only: ReadOnly = False,
+    output_schema: OutputSchema = True,
+    compact_jsonapi: CompactJsonapi = False,
 ) -> None:
     """Compose multiple schemas into one generated Rust MCP proxy crate."""
     _validate_transport(transport)
@@ -280,54 +288,35 @@ def compose(
 
 @app.command("package")
 def package(
-    input: Path = typer.Option(..., "--input", "-i", exists=True, dir_okay=False, readable=True),
-    output: Path = typer.Option(..., "--output", "-o", file_okay=False, help="Directory for the portable dist"),
-    kind: str | None = typer.Option(None, "--kind", help="openapi, google-discovery, or graphql"),
-    base_url: str | None = typer.Option(
-        None, "--base-url", help="Upstream base URL (default: OpenAPI servers[0].url)"
-    ),
-    name: str = typer.Option("generated-mcp", "--name"),
-    transport: str = typer.Option("stdio", "--transport", help="stdio, http, or both"),
-    core_path: str | None = typer.Option(
-        None,
-        "--core-path",
-        help="Override path to mcp-factory-core (default: auto-detected from mcp-gen install)",
-    ),
-    include_deprecated: bool = typer.Option(False, "--include-deprecated"),
-    tags: str | None = typer.Option(None, "--tags", help="Comma-separated OpenAPI tags filter"),
-    operations: str | None = typer.Option(
-        None,
-        "--operations",
-        help="Comma-separated OpenAPI operationIds or Google Discovery method IDs (* and ? wildcards allowed)",
-    ),
-    tool_config: Path | None = typer.Option(
-        None,
-        "--tool-config",
-        exists=True,
-        dir_okay=False,
-        readable=True,
-        help="TOML with tool profiles, description overrides and pagination cursor",
-    ),
-    read_only: bool = typer.Option(
-        False, "--read-only", help="Only generate non-mutating tools"
-    ),
-    output_schema: bool = typer.Option(
-        True,
-        "--output-schema/--no-output-schema",
-        help="Emit response schemas as MCP outputSchema (can be very large)",
-    ),
-    compact_jsonapi: bool = typer.Option(
-        False,
-        "--compact-jsonapi",
-        help="Strip JSON:API links and minify JSON responses at runtime",
-    ),
-    target: str | None = typer.Option(
-        None,
-        "--target",
-        help="Rust target triple for cross-compilation (e.g. x86_64-unknown-linux-gnu)",
-    ),
-    archive: bool = typer.Option(False, "--archive", help="Also create a .tar.gz next to the dist directory"),
-    keep_source: bool = typer.Option(False, "--keep-source", help="Keep generated Rust source beside the dist"),
+    input: Input,
+    output: Annotated[
+        Path, typer.Option("--output", "-o", file_okay=False, help="Directory for the portable dist")
+    ],
+    kind: Kind = None,
+    base_url: BaseUrl = None,
+    name: Name = "generated-mcp",
+    transport: Transport = "stdio",
+    core_path: CorePath = None,
+    include_deprecated: IncludeDeprecated = False,
+    tags: Tags = None,
+    operations: Operations = None,
+    tool_config: ToolConfig = None,
+    read_only: ReadOnly = False,
+    output_schema: OutputSchema = True,
+    compact_jsonapi: CompactJsonapi = False,
+    target: Annotated[
+        str | None,
+        typer.Option(
+            "--target",
+            help="Rust target triple for cross-compilation (e.g. x86_64-unknown-linux-gnu)",
+        ),
+    ] = None,
+    archive: Annotated[
+        bool, typer.Option("--archive", help="Also create a .tar.gz next to the dist directory")
+    ] = False,
+    keep_source: Annotated[
+        bool, typer.Option("--keep-source", help="Keep generated Rust source beside the dist")
+    ] = False,
 ) -> None:
     """Generate, build, and package a portable MCP server binary."""
     _validate_transport(transport)

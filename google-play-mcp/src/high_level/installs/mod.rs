@@ -16,8 +16,8 @@ use std::time::Instant;
 use base64::Engine;
 use mcp_factory_core::chrono::Utc;
 use mcp_factory_core::{
-    async_trait, AuthConfig, CustomToolHandler, CustomToolSpec, ProxyConfig, ProxyError,
-    ReadOnlyToolInvoker, ToolBody, ToolResult,
+    async_trait, AuthConfig, CustomToolHandler, CustomToolSpec, OperationInvoker, ProxyConfig,
+    ProxyError, ToolBody, ToolResult,
 };
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -499,7 +499,7 @@ struct InstallsHandler {
 impl CustomToolHandler for InstallsHandler {
     async fn call(
         &self,
-        _invoker: &dyn ReadOnlyToolInvoker,
+        _invoker: &dyn OperationInvoker,
         arguments: Value,
     ) -> Result<ToolResult, ProxyError> {
         let recorder = Recorder::default();

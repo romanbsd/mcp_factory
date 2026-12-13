@@ -207,9 +207,6 @@ impl AuthProvider for GoogleAdcAuthProvider {
         )
         .await
     }
-    fn api_key_query(&self) -> Option<(String, String)> {
-        None
-    }
 }
 
 #[cfg(test)]

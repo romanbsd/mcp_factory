@@ -10,9 +10,11 @@ from mcp_gen.models import (
     ParamBinding,
     RestOperation,
     ToolSpec,
+    READ_ONLY_METHODS,
     sanitize_tool_name,
     unique_name,
     glob_match,
+    verb_annotations,
 )
 
 
@@ -149,7 +151,7 @@ def _base_url(spec: dict[str, Any]) -> str | None:
 
 def _is_read_only(method_id: str, http_method: str) -> bool:
     """Classify retrieval-style Google methods, including POST-backed queries."""
-    if http_method in {"GET", "HEAD", "OPTIONS"}:
+    if http_method in READ_ONLY_METHODS:
         return True
     action = method_id.rsplit(".", 1)[-1].lower()
     if http_method == "POST" and action in {"query", "search"}:
@@ -228,7 +230,6 @@ def _method_to_tool(
     read_only: bool,
     body_required: bool,
 ) -> ToolSpec:
-    semantically_read_only = read_only
     input_schema, params, body_fields, raw_body = _collect_tool_parameters(
         method,
         definitions,
@@ -288,10 +289,7 @@ def _method_to_tool(
         ),
         title=method_id,
         output_schema=_method_output_schema(method, definitions),
-        read_only=semantically_read_only,
-        destructive=http_method == "DELETE",
-        idempotent=semantically_read_only or http_method in {"PUT", "DELETE"},
-        open_world=True,
+        **verb_annotations(http_method, read_only=read_only),
     )
 
 

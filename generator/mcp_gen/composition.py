@@ -28,7 +28,7 @@ def _uses_runtime_base_url(tool: ToolSpec) -> bool:
     if tool.rest is None:
         return False
     path = tool.rest.path_template
-    return not (path.startswith("https://") or path.startswith("http://"))
+    return not path.startswith(("https://", "http://"))
 
 
 def compose_generation_results(

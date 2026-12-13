@@ -9,7 +9,7 @@ use std::time::Duration;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use base64::Engine;
 use mcp_factory_core::{
-    AuthConfig, ExecutionKind, McpProxyServer, ProxyConfig, ReadOnlyToolInvoker, ToolSpec,
+    AuthConfig, ExecutionKind, McpProxyServer, OperationInvoker, ProxyConfig, ToolSpec,
 };
 use md5::{Digest, Md5};
 use serde_json::{json, Value};

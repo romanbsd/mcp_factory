@@ -20,16 +20,17 @@ async fn main() -> anyhow::Result<()> {
         config.server_name = "google-play-mcp".to_string();
     }
 
-    if std::env::args().any(|a| a == "--auth-login") {
-        return run_oauth_login(&config).await.map_err(Into::into);
-    }
-
     let custom_tools = extensions::build_custom_tools(&config);
     let resources = resources::build_resources();
     let auth = extensions::build_auth_provider(&config)?;
+    // A custom provider only means "built-in auth is unused" when it returns
+    // Some; when it declines, the configured core auth (oauth2) still applies.
+    if auth.is_none() && std::env::args().any(|a| a == "--auth-login") {
+        return run_oauth_login(&config).await.map_err(Into::into);
+    }
     let server = McpProxyServer::builder(config)
         .auth_provider(auth)
-        .tools(&tools::build_tools())?
+        .operation_catalog(tools::operation_catalog())?
         .custom_tools(&custom_tools)?
         .resources(&resources)?
         .build()?;

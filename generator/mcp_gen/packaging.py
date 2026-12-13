@@ -60,14 +60,7 @@ def target_triple(target: str | None) -> str:
         return target
     arch = platform.machine()
     system = platform.system().lower()
-    if system == "darwin":
-        os_name = "macos"
-    elif system == "linux":
-        os_name = "linux"
-    elif system == "windows":
-        os_name = "windows"
-    else:
-        os_name = system
+    os_name = {"darwin": "macos"}.get(system, system)
     return f"{arch}-{os_name}"
 
 

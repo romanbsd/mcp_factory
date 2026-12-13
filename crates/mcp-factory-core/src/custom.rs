@@ -220,12 +220,24 @@ pub(crate) struct CustomToolRegistry {
 }
 
 impl CustomToolRegistry {
-    pub(crate) fn register(&mut self, tool: CustomToolSpec) -> Result<(), ProxyError> {
-        if self.contains(&tool.name) {
-            return Err(ProxyError::DuplicateTool(tool.name.clone()));
+    /// Reject duplicates and store the compiled validator; the caller then
+    /// inserts the spec into its own map.
+    fn admit(
+        &mut self,
+        name: &str,
+        input_schema: &Value,
+        hints: &ToolHints,
+    ) -> Result<(), ProxyError> {
+        if self.contains(name) {
+            return Err(ProxyError::DuplicateTool(name.to_string()));
         }
-        let validator = compile_validator(&tool.name, &tool.input_schema, &tool.hints)?;
-        self.validators.insert(tool.name.clone(), validator);
+        let validator = compile_validator(name, input_schema, hints)?;
+        self.validators.insert(name.to_string(), validator);
+        Ok(())
+    }
+
+    pub(crate) fn register(&mut self, tool: CustomToolSpec) -> Result<(), ProxyError> {
+        self.admit(&tool.name, &tool.input_schema, &tool.hints)?;
         self.tools.insert(tool.name.clone(), tool);
         Ok(())
     }
@@ -254,11 +266,7 @@ impl CustomToolRegistry {
         &mut self,
         tool: ContextualToolSpec,
     ) -> Result<(), ProxyError> {
-        if self.contains(&tool.name) {
-            return Err(ProxyError::DuplicateTool(tool.name.clone()));
-        }
-        let validator = compile_validator(&tool.name, &tool.input_schema, &tool.hints)?;
-        self.validators.insert(tool.name.clone(), validator);
+        self.admit(&tool.name, &tool.input_schema, &tool.hints)?;
         self.contextual.insert(tool.name.clone(), tool);
         Ok(())
     }

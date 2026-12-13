@@ -10,7 +10,18 @@ from jinja2 import Environment, PackageLoader, select_autoescape
 
 from mcp_gen.models import GenerationResult
 
-_EXTENSIONS_TAKE_CONFIG = re.compile(r"fn\s+build_custom_tools\s*\(\s*[^)\s]")
+# Optional hooks detected in handwritten extensions.rs. Each one may take
+# `&config` or nothing (older scaffolds); main.rs calls it the way it is written.
+_EXTENSION_HOOKS = (
+    "build_custom_tools",
+    "build_resources",
+    "build_auth_provider",
+    "configure_config",
+    "build_prompts",
+    "build_contextual_tools",
+    "build_resource_provider",
+    "build_completion_provider",
+)
 
 
 def _rust_string_literal(value: str) -> str:
@@ -119,44 +130,10 @@ def render_crate(
         extension_path.write_text(f"{rendered.rstrip()}\n", encoding="utf-8")
     extension_source = extension_path.read_text(encoding="utf-8")
 
-    # Older scaffolds declare `build_custom_tools()` without the config
-    # parameter; keep calling them the way they were written.
-    context["extensions_take_config"] = bool(_EXTENSIONS_TAKE_CONFIG.search(extension_source))
-
-    context["extensions_have_resources"] = bool(
-        re.search(r"pub\s+fn\s+build_resources\s*\(", extension_source)
-    )
-    context["extensions_have_auth"] = bool(
-        re.search(r"pub\s+fn\s+build_auth_provider\s*\(", extension_source)
-    )
-    context["extensions_configure_config"] = bool(
-        re.search(r"pub\s+fn\s+configure_config\s*\(", extension_source)
-    )
-    context["extensions_have_prompts"] = bool(
-        re.search(r"pub\s+fn\s+build_prompts\s*\(", extension_source)
-    )
-    context["extensions_have_contextual_tools"] = bool(
-        re.search(r"pub\s+fn\s+build_contextual_tools\s*\(", extension_source)
-    )
-    context["extensions_have_resource_provider"] = bool(
-        re.search(r"pub\s+fn\s+build_resource_provider\s*\(", extension_source)
-    )
-    context["extensions_have_completion_provider"] = bool(
-        re.search(r"pub\s+fn\s+build_completion_provider\s*\(", extension_source)
-    )
-
-    def takes_config(function: str) -> bool:
-        """Any first parameter counts, regardless of how the author named it."""
-        return bool(re.search(rf"pub\s+fn\s+{function}\s*\(\s*[^)\s]", extension_source))
-
-    context["extensions_prompts_take_config"] = takes_config("build_prompts")
-    context["extensions_contextual_take_config"] = takes_config("build_contextual_tools")
-    context["extensions_resource_provider_take_config"] = takes_config(
-        "build_resource_provider"
-    )
-    context["extensions_completion_provider_take_config"] = takes_config(
-        "build_completion_provider"
-    )
+    for hook in _EXTENSION_HOOKS:
+        declared = re.search(rf"pub\s+fn\s+{hook}\s*\((\s*[^)\s])?", extension_source)
+        context[f"has_{hook}"] = declared is not None
+        context[f"{hook}_takes_config"] = bool(declared and declared.group(1))
 
     templates = {
         "Cargo.toml.j2": output_dir / "Cargo.toml",

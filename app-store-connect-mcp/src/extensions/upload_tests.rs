@@ -2,7 +2,7 @@ use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use mcp_factory_core::{async_trait, ProxyError, ReadOnlyToolInvoker, ToolResult};
+use mcp_factory_core::{async_trait, OperationInvoker, ProxyError, ToolResult};
 use serde_json::{json, Value};
 use tokio::sync::Semaphore;
 use wiremock::matchers::{body_bytes, header, method, path};
@@ -32,7 +32,7 @@ impl Invoker {
     }
 }
 #[async_trait]
-impl ReadOnlyToolInvoker for Invoker {
+impl OperationInvoker for Invoker {
     async fn invoke_read_only(&self, name: &str, args: Value) -> Result<ToolResult, ProxyError> {
         self.take(name, args)
     }
@@ -294,7 +294,7 @@ async fn large_file_limit_and_error_body_cap() {
 
 struct SlowPoll(Invoker);
 #[async_trait]
-impl ReadOnlyToolInvoker for SlowPoll {
+impl OperationInvoker for SlowPoll {
     async fn invoke_read_only(&self, _: &str, _: Value) -> Result<ToolResult, ProxyError> {
         tokio::time::sleep(Duration::from_secs(30)).await;
         panic!("processing deadline did not cancel polling")

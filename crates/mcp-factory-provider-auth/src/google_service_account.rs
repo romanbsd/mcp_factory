@@ -51,8 +51,4 @@ impl AuthProvider for GoogleServiceAccountAuthProvider {
         crate::google_token::apply_request_auth(self.provider.as_ref(), &self.scopes, None, request)
             .await
     }
-
-    fn api_key_query(&self) -> Option<(String, String)> {
-        None
-    }
 }

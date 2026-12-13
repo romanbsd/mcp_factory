@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
-use mcp_factory_core::{async_trait, ProxyError, ReadOnlyToolInvoker, ToolBody, ToolResult};
+use mcp_factory_core::{async_trait, OperationInvoker, ProxyError, ToolBody, ToolResult};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
@@ -175,7 +175,7 @@ impl Storage for FakeStorage {
 struct NoInvoker;
 
 #[async_trait]
-impl ReadOnlyToolInvoker for NoInvoker {
+impl OperationInvoker for NoInvoker {
     async fn invoke_read_only(&self, name: &str, _: Value) -> Result<ToolResult, ProxyError> {
         Err(ProxyError::Other(format!(
             "install tools must not call {name}"

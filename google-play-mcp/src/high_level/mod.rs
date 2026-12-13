@@ -11,7 +11,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use mcp_factory_core::{
-    async_trait, CustomToolHandler, CustomToolSpec, ProxyError, ReadOnlyToolInvoker, ToolHints,
+    async_trait, CustomToolHandler, CustomToolSpec, OperationInvoker, ProxyError, ToolHints,
     ToolResult,
 };
 use serde_json::{json, Value};
@@ -34,7 +34,7 @@ struct ReportHandler(ReportKind);
 impl CustomToolHandler for ReportHandler {
     async fn call(
         &self,
-        invoker: &dyn ReadOnlyToolInvoker,
+        invoker: &dyn OperationInvoker,
         arguments: Value,
     ) -> Result<ToolResult, ProxyError> {
         let mut client = client::EvidenceClient::new(invoker);

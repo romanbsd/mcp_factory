@@ -27,7 +27,9 @@ pub trait AuthProvider: Send + Sync {
         request: RequestBuilder,
     ) -> Result<RequestBuilder, ProxyError>;
 
-    fn api_key_query(&self) -> Option<(String, String)>;
+    fn api_key_query(&self) -> Option<(String, String)> {
+        None
+    }
 }
 
 /// Immutable credentials for exactly one authenticated HTTP request.
@@ -97,10 +99,6 @@ impl AuthProvider for OAuth2AuthProvider {
     ) -> Result<RequestBuilder, ProxyError> {
         let token = self.inner.bearer_token().await?;
         Ok(request.bearer_auth(token))
-    }
-
-    fn api_key_query(&self) -> Option<(String, String)> {
-        None
     }
 }
 

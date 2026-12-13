@@ -5,8 +5,7 @@ use std::io::Write;
 use flate2::write::GzEncoder;
 use flate2::Compression;
 use mcp_factory_core::{
-    ExecutionKind, McpProxyServer, MediaUploadOperation, ReadOnlyToolInvoker, RestOperation,
-    ToolSpec,
+    ExecutionKind, McpProxyServer, MediaUploadOperation, OperationInvoker, RestOperation, ToolSpec,
 };
 use serde_json::json;
 use wiremock::matchers::{body_string_contains, header, headers, method, path};
@@ -595,9 +594,6 @@ async fn server_owned_auth_injection_and_missing_adapter_fail_closed() {
             request: reqwest::RequestBuilder,
         ) -> Result<reqwest::RequestBuilder, ProxyError> {
             Ok(request.header("X-Adapter", "injected"))
-        }
-        fn api_key_query(&self) -> Option<(String, String)> {
-            None
         }
     }
     let config = ProxyConfig {

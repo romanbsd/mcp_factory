@@ -47,11 +47,7 @@ pub async fn read_error_prefix(
     let mut text = String::from_utf8_lossy(&bytes).into_owned();
     if text.len() > limit {
         truncated = true;
-        let mut end = limit;
-        while !text.is_char_boundary(end) {
-            end -= 1;
-        }
-        text.truncate(end);
+        text.truncate(text.floor_char_boundary(limit));
     }
     Ok(ErrorPrefix {
         text,
@@ -65,17 +61,10 @@ pub async fn read_error_prefix(
 /// inputs are passed through without allocating their contents.
 pub fn decoded_reader<'a, R: Read + Seek + 'a>(mut source: R) -> io::Result<Box<dyn Read + 'a>> {
     source.seek(SeekFrom::Start(0))?;
-    let mut magic = [0u8; 2];
-    let mut count = 0;
-    while count < magic.len() {
-        let read = source.read(&mut magic[count..])?;
-        if read == 0 {
-            break;
-        }
-        count += read;
-    }
+    let mut magic = Vec::with_capacity(2);
+    source.by_ref().take(2).read_to_end(&mut magic)?;
     source.seek(SeekFrom::Start(0))?;
-    if count == 2 && magic == [0x1f, 0x8b] {
+    if magic == [0x1f, 0x8b] {
         Ok(Box::new(flate2::read::MultiGzDecoder::new(source)))
     } else {
         Ok(Box::new(source))
@@ -98,10 +87,10 @@ pub fn shared_transfer_budget() -> std::sync::Arc<tokio::sync::Semaphore> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::io::{Cursor, Write};
-    fn gzip(bytes: &[u8]) -> Vec<u8> {
+    pub(crate) fn gzip(bytes: &[u8]) -> Vec<u8> {
         let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
         encoder.write_all(bytes).unwrap();
         encoder.finish().unwrap()

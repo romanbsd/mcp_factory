@@ -1,7 +1,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::sync::Mutex;
 
-use mcp_factory_core::{async_trait, ProxyError, ReadOnlyToolInvoker, ToolBody, ToolResult};
+use mcp_factory_core::{async_trait, OperationInvoker, ProxyError, ToolBody, ToolResult};
 use serde_json::{json, Value};
 
 use super::{build_tools, registry};
@@ -27,7 +27,7 @@ impl FakeInvoker {
 }
 
 #[async_trait]
-impl ReadOnlyToolInvoker for FakeInvoker {
+impl OperationInvoker for FakeInvoker {
     async fn invoke_read_only(
         &self,
         name: &str,

@@ -88,16 +88,7 @@ mod tests {
                 name,
                 "analyticsadmin_v1alpha_properties_reportingDataAnnotations_list"
             );
-            let op = crate::tools::operation_catalog()
-                .iter()
-                .find(|o| o.name == name)
-                .unwrap();
-            let tool = (op.build)();
-            assert_eq!(tool.hints.read_only, Some(true));
-            jsonschema::validator_for(&tool.input_schema)
-                .unwrap()
-                .validate(&args)
-                .unwrap();
+            crate::extensions::assert_generated_read_only(name, &args);
             self.0.lock().unwrap().push(args);
             Ok(ToolResult::text("{}").with_structured(Some(json!({"reportingDataAnnotations":[{"title":"Release","annotationDateRange":{"startDate":{"year":2026,"month":1,"day":1},"endDate":{"year":2026,"month":1,"day":5}}}],"nextPageToken":"next"}))))
         }

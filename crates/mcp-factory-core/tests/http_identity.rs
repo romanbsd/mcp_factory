@@ -42,9 +42,6 @@ impl AuthProvider for Users {
     ) -> Result<reqwest::RequestBuilder, ProxyError> {
         panic!("host identity must never be used")
     }
-    fn api_key_query(&self) -> Option<(String, String)> {
-        None
-    }
 }
 #[async_trait]
 impl AuthProvider for User {
@@ -53,9 +50,6 @@ impl AuthProvider for User {
         request: reqwest::RequestBuilder,
     ) -> Result<reqwest::RequestBuilder, ProxyError> {
         Ok(request.bearer_auth(self.0))
-    }
-    fn api_key_query(&self) -> Option<(String, String)> {
-        None
     }
 }
 struct Workflow;

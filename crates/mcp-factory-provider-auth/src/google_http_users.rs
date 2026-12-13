@@ -107,9 +107,6 @@ impl AuthProvider for GoogleHttpUsers {
             "authenticated HTTP identity required; host ADC fallback is disabled".into(),
         ))
     }
-    fn api_key_query(&self) -> Option<(String, String)> {
-        None
-    }
 }
 
 #[cfg(test)]

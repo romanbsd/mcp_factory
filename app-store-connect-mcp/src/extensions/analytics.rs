@@ -180,13 +180,9 @@ fn collect_preview(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::{Cursor, Write};
+    use std::io::Cursor;
 
-    fn gzip(bytes: &[u8]) -> Vec<u8> {
-        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
-        encoder.write_all(bytes).unwrap();
-        encoder.finish().unwrap()
-    }
+    use crate::extensions::test_support::gzip;
 
     #[test]
     fn streaming_preview_counts_unicode_and_checks_the_entire_segment() {

@@ -727,13 +727,7 @@ async fn bounded_error_body(response: reqwest::Response) -> String {
         },
         Err(error) => format!("response read failed: {}", error.without_url()),
     };
-    if body.len() > MAX_ERROR_BYTES {
-        let mut end = MAX_ERROR_BYTES;
-        while !body.is_char_boundary(end) {
-            end -= 1;
-        }
-        body.truncate(end);
-    }
+    body.truncate(body.floor_char_boundary(MAX_ERROR_BYTES));
     body
 }
 
