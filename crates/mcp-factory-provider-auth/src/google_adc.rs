@@ -368,7 +368,7 @@ mod retry_tests {
 
     #[tokio::test]
     async fn exponential_backoff_calculation() {
-        let auth = GoogleAdcAuthProvider::new(&["read".into()]).unwrap();
+        let _auth = GoogleAdcAuthProvider::new(&["read".into()]).unwrap();
 
         // Test backoff calculation
         let test_cases = vec![
