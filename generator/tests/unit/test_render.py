@@ -278,3 +278,32 @@ def test_completion_provider_hook_is_wired(tmp_path: Path) -> None:
 
     assert "extensions::build_completion_provider(&config);" in main
     assert ".completion_provider(completion_provider)" in main
+
+
+def test_custom_auth_provider_gates_oauth_login_on_its_result(tmp_path: Path) -> None:
+    output = tmp_path / "server"
+    output.joinpath("src").mkdir(parents=True)
+    (output / "src" / "extensions.rs").write_text(
+        "pub fn build_auth_provider(_config: &mcp_factory_core::ProxyConfig)"
+        " -> Result<Option<std::sync::Arc<dyn mcp_factory_core::AuthProvider>>,"
+        " mcp_factory_core::ProxyError> { Ok(None) }\n",
+        encoding="utf-8",
+    )
+
+    main = _render_empty(output)
+
+    assert "if auth.is_none() && std::env::args().any(|a| a == \"--auth-login\")" in main
+    assert ".auth_provider(auth)" in main
+    config = (output / "config.toml").read_text(encoding="utf-8")
+    assert "cargo run -- --auth-login" not in config
+
+
+def test_servers_without_a_custom_provider_keep_the_plain_login_check(
+    tmp_path: Path,
+) -> None:
+    main = _render_empty(tmp_path / "server")
+
+    assert "auth.is_none()" not in main
+    assert "if std::env::args().any(|a| a == \"--auth-login\")" in main
+    config = (tmp_path / "server" / "config.toml").read_text(encoding="utf-8")
+    assert "cargo run -- --auth-login" in config
