@@ -1011,10 +1011,12 @@ mod tests {
             )
             .await
             .unwrap();
-        let calls = mock.0.lock().unwrap();
-        assert_eq!(calls[0].1["entity"], "properties/123");
-        assert_eq!(calls[0].1["body"]["returnEntityQuota"], true);
-        assert!(calls[0].1["body"].get("returnPropertyQuota").is_none());
+        {
+            let calls = mock.0.lock().unwrap();
+            assert_eq!(calls[0].1["entity"], "properties/123");
+            assert_eq!(calls[0].1["body"]["returnEntityQuota"], true);
+            assert!(calls[0].1["body"].get("returnPropertyQuota").is_none());
+        }
 
         // Test that verbose=false omits quota fields
         let mock2 = Mock(Mutex::new(vec![]));
@@ -1332,7 +1334,10 @@ mod new_features_tests {
 
         let calls = mock.0.lock().unwrap();
         let filter = &calls[0].1["body"]["dimensionFilter"];
-        assert!(filter["andGroup"]["expressions"].as_array().unwrap().len() > 0);
+        assert!(!filter["andGroup"]["expressions"]
+            .as_array()
+            .unwrap()
+            .is_empty());
     }
 
     #[test]
@@ -1622,10 +1627,10 @@ mod new_features_tests {
             .call(&mock, json!({"propertyId":"123","verbose":false}))
             .await
             .unwrap();
-        let calls = mock.0.lock().unwrap();
-        assert_eq!(calls[0].1["body"]["returnPropertyQuota"], false);
-
-        drop(calls);
+        assert_eq!(
+            mock.0.lock().unwrap()[0].1["body"]["returnPropertyQuota"],
+            false
+        );
 
         // verbose=true
         Handler("analytics_overview")
