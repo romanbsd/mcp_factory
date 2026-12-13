@@ -98,15 +98,51 @@ impl ResourcePayload {
     }
 }
 
-/// Handle a provider can keep to announce resource changes.
+/// Stable identity for one MCP session.
+///
+/// HTTP transports expose `Mcp-Session-Id`; stdio has a single session, which
+/// is represented by [`SessionId::stdio`].
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct SessionId(String);
+
+impl SessionId {
+    pub fn new(value: impl Into<String>) -> Self {
+        Self(value.into())
+    }
+
+    pub fn stdio() -> Self {
+        Self("stdio".into())
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    /// Derive the session from injected HTTP request parts. Stdio and stateless
+    /// requests share the `stdio` identity.
+    pub fn from_parts(parts: Option<&axum::http::request::Parts>) -> Self {
+        parts
+            .and_then(|parts| parts.headers.get("mcp-session-id"))
+            .and_then(|value| value.to_str().ok())
+            .map(Self::new)
+            .unwrap_or_else(Self::stdio)
+    }
+}
+
+/// Handle a provider can keep to announce resource changes for one session.
 #[derive(Clone)]
 pub struct ResourceNotifier {
     peer: Peer<RoleServer>,
+    session: SessionId,
 }
 
 impl ResourceNotifier {
-    pub(crate) fn new(peer: Peer<RoleServer>) -> Self {
-        Self { peer }
+    pub(crate) fn new(peer: Peer<RoleServer>, session: SessionId) -> Self {
+        Self { peer, session }
+    }
+
+    pub fn session(&self) -> &SessionId {
+        &self.session
     }
 
     pub async fn updated(&self, uri: impl Into<String>) -> Result<(), ProxyError> {
@@ -155,22 +191,23 @@ pub trait ResourceProvider: Send + Sync {
     }
 
     /// Called once per client subscription. A provider that stores the notifier
-    /// can push updates for that URI.
-    ///
-    /// `unsubscribe` currently receives only the URI: the runtime does not expose
-    /// a stable session identity, so a multi-client deployment must keep its own
-    /// per-session bookkeeping if two clients may subscribe to the same URI.
-    async fn subscribe(&self, uri: &str, notifier: ResourceNotifier) -> Result<(), ProxyError> {
-        let _ = (uri, notifier);
+    /// can push updates for that URI in that session.
+    async fn subscribe(
+        &self,
+        session: &SessionId,
+        uri: &str,
+        notifier: ResourceNotifier,
+    ) -> Result<(), ProxyError> {
+        let _ = (session, uri, notifier);
         Err(ProxyError::Validation(
             "this provider does not support resource subscriptions".into(),
         ))
     }
 
-    /// Stop delivering updates for `uri`. See [`ResourceProvider::subscribe`]
-    /// for the session-identity limitation.
-    async fn unsubscribe(&self, uri: &str) -> Result<(), ProxyError> {
-        let _ = uri;
+    /// Stop delivering updates for `uri` in `session`, leaving other sessions'
+    /// subscriptions intact.
+    async fn unsubscribe(&self, session: &SessionId, uri: &str) -> Result<(), ProxyError> {
+        let _ = (session, uri);
         Ok(())
     }
 }
@@ -178,6 +215,17 @@ pub trait ResourceProvider: Send + Sync {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn session_id_comes_from_the_http_header() {
+        let (parts, _) = axum::http::Request::builder()
+            .header("mcp-session-id", "abc-123")
+            .body(())
+            .unwrap()
+            .into_parts();
+        assert_eq!(SessionId::from_parts(Some(&parts)).as_str(), "abc-123");
+        assert_eq!(SessionId::from_parts(None).as_str(), "stdio");
+    }
 
     #[test]
     fn reads_registered_resource() {
