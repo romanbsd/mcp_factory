@@ -6,7 +6,6 @@ members = [
     "google-play-mcp",
     "app-store-connect-mcp",
     "google-analytics-mcp",
-    "cloudhealth-mcp",
 ]
 
 [workspace.package]
