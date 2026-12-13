@@ -24,8 +24,9 @@ pub struct CompletionRequest {
 }
 
 /// Answer completion requests from one source. Values are returned in the order
-/// they should appear in a picker; duplicates and over-limit values are trimmed
-/// by the server.
+/// they should appear in a picker. The server drops duplicates and empty
+/// strings and caps the result at the protocol maximum, reporting the cap
+/// through `total`/`has_more`.
 #[async_trait]
 pub trait CompletionProvider: Send + Sync {
     async fn complete(&self, request: &CompletionRequest) -> Result<Vec<String>, ProxyError>;

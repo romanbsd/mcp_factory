@@ -241,16 +241,18 @@ impl McpProxyServer {
         capabilities
     }
 
-    /// Answer one completion request, trimming duplicates and the protocol cap.
-    pub async fn complete_arguments(
+    /// Answer one completion request, trimming duplicates and empty values and
+    /// capping the result. Returns the page and the pre-cap count so callers can
+    /// report truncation.
+    pub async fn complete_arguments_page(
         &self,
         reference: CompletionReference,
         argument: &str,
         value: &str,
         context: std::collections::HashMap<String, String>,
-    ) -> Result<Vec<String>, ProxyError> {
+    ) -> Result<(Vec<String>, usize), ProxyError> {
         let Some(provider) = &self.inner.completion_provider else {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), 0));
         };
         let request = CompletionRequest {
             reference,
@@ -264,8 +266,58 @@ impl McpProxyServer {
             .into_iter()
             .filter(|value| !value.is_empty() && seen.insert(value.clone()))
             .collect();
+        let total = unique.len();
         unique.truncate(CompletionInfo::MAX_VALUES);
-        Ok(unique)
+        Ok((unique, total))
+    }
+
+    /// Capped completion values, as returned to simple callers.
+    pub async fn complete_arguments(
+        &self,
+        reference: CompletionReference,
+        argument: &str,
+        value: &str,
+        context: std::collections::HashMap<String, String>,
+    ) -> Result<Vec<String>, ProxyError> {
+        Ok(self
+            .complete_arguments_page(reference, argument, value, context)
+            .await?
+            .0)
+    }
+
+    /// Map a protocol completion request and build the protocol result.
+    pub async fn complete_result(
+        &self,
+        request: CompleteRequestParams,
+    ) -> Result<CompleteResult, ProxyError> {
+        let reference = match request.r#ref {
+            CompletionRef::Prompt(prompt) => CompletionReference::Prompt { name: prompt.name },
+            CompletionRef::Resource(resource) => {
+                CompletionReference::ResourceTemplate { uri: resource.uri }
+            }
+            _ => {
+                return Err(ProxyError::Validation(
+                    "unsupported completion reference".into(),
+                ))
+            }
+        };
+        let context = request
+            .context
+            .and_then(|context| context.arguments)
+            .unwrap_or_default();
+        let (values, total) = self
+            .complete_arguments_page(
+                reference,
+                &request.argument.name,
+                &request.argument.value,
+                context,
+            )
+            .await?;
+        let truncated = total > values.len();
+        let mut completion = CompletionInfo::new(values).map_err(ProxyError::Other)?;
+        completion.total = Some(total as u32);
+        completion.has_more = Some(truncated);
+        Ok(CompleteResult::new(completion))
     }
 
     /// Static specs plus provider entries, with static URIs winning a collision.
@@ -788,34 +840,7 @@ impl ServerHandler for McpProxyServer {
                 rmcp::model::CompleteRequestMethod,
             >());
         }
-        let reference = match request.r#ref {
-            CompletionRef::Prompt(prompt) => CompletionReference::Prompt { name: prompt.name },
-            CompletionRef::Resource(resource) => {
-                CompletionReference::ResourceTemplate { uri: resource.uri }
-            }
-            _ => {
-                return Err(McpError::invalid_params(
-                    "unsupported completion reference",
-                    None,
-                ))
-            }
-        };
-        let context = request
-            .context
-            .and_then(|context| context.arguments)
-            .unwrap_or_default();
-        let values = self
-            .complete_arguments(
-                reference,
-                &request.argument.name,
-                &request.argument.value,
-                context,
-            )
-            .await
-            .map_err(McpError::from)?;
-        let completion =
-            CompletionInfo::new(values).map_err(|error| McpError::internal_error(error, None))?;
-        Ok(CompleteResult::new(completion))
+        self.complete_result(request).await.map_err(McpError::from)
     }
 
     async fn list_prompts(

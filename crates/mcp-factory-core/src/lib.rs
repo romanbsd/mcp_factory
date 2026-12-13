@@ -36,7 +36,10 @@ pub use rest::{
     resolve_media_file, MediaUploadOperation, ParamBinding, ParamLocation, RestOperation,
     RestProxyExecutor,
 };
-pub use rmcp::model::{ElicitationSchema, ElicitationSchemaBuilder, ResourceContents};
+pub use rmcp::model::{
+    ArgumentInfo, CompleteRequestParams, CompleteResult, CompletionContext, ElicitationSchema,
+    ElicitationSchemaBuilder, Reference, ResourceContents,
+};
 pub use server::McpProxyServer;
 pub use tokio_util;
 pub use tools::{ExecutionKind, ToolBody, ToolHints, ToolRegistry, ToolResult, ToolSpec};

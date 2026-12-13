@@ -757,3 +757,67 @@ async fn completion_capability_is_absent_without_a_provider() {
         .unwrap()
         .is_empty());
 }
+
+use std::sync::Mutex;
+
+struct RecordingCompletions {
+    seen: Mutex<Option<CompletionRequest>>,
+}
+
+#[async_trait]
+impl CompletionProvider for RecordingCompletions {
+    async fn complete(&self, request: &CompletionRequest) -> Result<Vec<String>, ProxyError> {
+        *self.seen.lock().unwrap() = Some(request.clone());
+        Ok((0..152).map(|index| format!("value-{index}")).collect())
+    }
+}
+
+#[tokio::test]
+async fn complete_result_maps_references_and_reports_truncation() {
+    use mcp_factory_core::{ArgumentInfo, CompleteRequestParams, CompletionContext, Reference};
+
+    let provider = Arc::new(RecordingCompletions {
+        seen: Mutex::new(None),
+    });
+    let server = McpProxyServer::builder(ProxyConfig::default())
+        .completion_provider(provider.clone())
+        .build()
+        .unwrap();
+
+    let mut context = std::collections::HashMap::new();
+    context.insert("notebook_id".to_string(), "nb".to_string());
+    let request = CompleteRequestParams::new(
+        Reference::for_prompt("summarize_note"),
+        ArgumentInfo::new("note_id", "alp"),
+    )
+    .with_context(CompletionContext::with_arguments(context));
+
+    let result = server.complete_result(request).await.unwrap();
+    assert_eq!(result.completion.values.len(), 100);
+    assert_eq!(result.completion.total, Some(152));
+    assert_eq!(result.completion.has_more, Some(true));
+    let seen = provider.seen.lock().unwrap().clone().unwrap();
+    assert_eq!(
+        seen.reference,
+        CompletionReference::Prompt {
+            name: "summarize_note".into()
+        }
+    );
+    assert_eq!(
+        seen.context.get("notebook_id").map(String::as_str),
+        Some("nb")
+    );
+
+    let request = CompleteRequestParams::new(
+        Reference::for_resource("upnote://tag/{tag}"),
+        ArgumentInfo::new("tag", "work"),
+    );
+    server.complete_result(request).await.unwrap();
+    let seen = provider.seen.lock().unwrap().clone().unwrap();
+    assert_eq!(
+        seen.reference,
+        CompletionReference::ResourceTemplate {
+            uri: "upnote://tag/{tag}".into()
+        }
+    );
+}
