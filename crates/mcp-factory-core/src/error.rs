@@ -25,6 +25,10 @@ pub enum ProxyError {
 
     #[error("{0}")]
     Other(String),
+
+    /// The work stopped because it was cancelled, not because it failed.
+    #[error("cancelled: {0}")]
+    Cancelled(String),
 }
 
 impl From<ProxyError> for rmcp::ErrorData {
@@ -35,6 +39,7 @@ impl From<ProxyError> for rmcp::ErrorData {
             ProxyError::ToolNotFound(_)
             | ProxyError::ResourceNotFound(_)
             | ProxyError::Validation(_) => rmcp::ErrorData::invalid_params(err.to_string(), None),
+            ProxyError::Cancelled(_) => rmcp::ErrorData::internal_error(err.to_string(), None),
             _ => rmcp::ErrorData::internal_error(err.to_string(), None),
         }
     }

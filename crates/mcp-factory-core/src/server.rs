@@ -58,6 +58,8 @@ struct McpProxyServerInner {
     /// Session that created each task. `tasks/*` only answers its owner, so one
     /// HTTP client cannot read or cancel another's task by id.
     task_owners: std::sync::Mutex<HashMap<String, SessionId>>,
+    /// Maximum non-terminal tasks per owner.
+    task_limit: usize,
 }
 
 pub struct McpProxyServerBuilder {
@@ -78,6 +80,7 @@ pub struct McpProxyServerBuilder {
     assigned_tools: HashSet<String>,
     offered_tools: HashSet<String>,
     task_tools: HashMap<String, TaskSpec>,
+    task_limit: usize,
 }
 
 impl McpProxyServer {
@@ -240,17 +243,18 @@ impl McpProxyServer {
         let server = self.clone();
         let task = self.inner.tasks.spawn(spec.options, move |task_context| {
             Box::pin(async move {
-                let (cancellation, watcher) = crate::custom::task_cancellation(&task_context);
+                // Dropping the guard aborts the watcher even if this future is
+                // dropped mid-call, which a plain `abort()` after the await
+                // would miss.
+                let cancellation = crate::custom::task_cancellation(&task_context);
                 let tool_context =
-                    ToolContext::for_task(context, cancellation, task_context.clone());
+                    ToolContext::for_task(context, cancellation.token(), task_context.clone());
                 let outcome = server
                     .dispatch_by_name(&name, args, Some(&tool_context))
                     .await;
-                // The watcher parks on `cancelled()` until the manager evicts
-                // the entry, so stop it as soon as the call settles.
-                watcher.abort();
                 match outcome {
                     Ok(result) => Ok(result_to_call(result, &name)),
+                    Err(ProxyError::Cancelled(_)) => Err(TaskExit::Cancelled),
                     Err(error) if task_context.is_cancel_requested() => {
                         tracing::debug!(
                             tool = %name,
@@ -263,12 +267,38 @@ impl McpProxyServer {
                 }
             })
         });
-        self.inner
+        {
+            let mut owners = self
+                .inner
+                .task_owners
+                .lock()
+                .expect("task owner lock poisoned");
+            owners.insert(task.task_id.clone(), owner);
+            // Drop entries the manager no longer knows: that is the only signal
+            // we get that a task expired or was evicted. Bounded by retained
+            // terminal tasks, not by every task ever created.
+            owners.retain(|id, _| self.inner.tasks.get_task(id).is_ok());
+        }
+        task
+    }
+
+    /// Non-terminal tasks this owner already holds.
+    fn in_flight_tasks(&self, owner: &SessionId) -> usize {
+        let owners = self
+            .inner
             .task_owners
             .lock()
-            .expect("task owner lock poisoned")
-            .insert(task.task_id.clone(), owner);
-        task
+            .expect("task owner lock poisoned");
+        owners
+            .iter()
+            .filter(|(_, scope)| *scope == owner)
+            .filter(|(id, _)| {
+                self.inner
+                    .tasks
+                    .get_task(id)
+                    .is_ok_and(|task| !task.status().is_terminal())
+            })
+            .count()
     }
 
     /// Reject `tasks/*` for a task another session created. The id is opaque,
@@ -278,14 +308,15 @@ impl McpProxyServer {
         task_id: &str,
         context: &RequestContext<RoleServer>,
     ) -> Result<(), McpError> {
-        let scope = SessionId::for_scope(context.extensions.get::<axum::http::request::Parts>());
+        let scope =
+            SessionId::for_task_scope(context.extensions.get::<axum::http::request::Parts>());
         let owners = self
             .inner
             .task_owners
             .lock()
             .expect("task owner lock poisoned");
-        match owners.get(task_id) {
-            Some(owner) if *owner == scope => Ok(()),
+        match (owners.get(task_id), scope) {
+            (Some(owner), Ok(scope)) if *owner == scope => Ok(()),
             _ => Err(McpError::invalid_params(
                 format!("unknown task: {task_id}"),
                 None,
@@ -643,6 +674,7 @@ impl McpProxyServerBuilder {
             assigned_tools: HashSet::new(),
             offered_tools: HashSet::new(),
             task_tools: HashMap::new(),
+            task_limit: 16,
         }
     }
 
@@ -808,6 +840,16 @@ impl McpProxyServerBuilder {
         self
     }
 
+    /// Cap how many non-terminal tasks one session may hold (default 16).
+    ///
+    /// A task keeps running after its originating request ends, so without a
+    /// cap a client could leave unbounded work behind by calling a task tool
+    /// repeatedly.
+    pub fn task_concurrency_limit(mut self, limit: usize) -> Self {
+        self.task_limit = limit.max(1);
+        self
+    }
+
     pub fn build(self) -> Result<McpProxyServer, ProxyError> {
         let mut unknown: Vec<_> = self
             .assigned_tools
@@ -923,6 +965,7 @@ impl McpProxyServerBuilder {
                 task_tools,
                 tasks: TaskManager::new(),
                 task_owners: std::sync::Mutex::new(HashMap::new()),
+                task_limit: self.task_limit,
                 prompts: self.prompts,
                 resources: self.resources,
                 resource_provider: self.resource_provider,
@@ -992,8 +1035,16 @@ impl ServerHandler for McpProxyServer {
                         CallToolResult::error(vec![ContentBlock::text(error.to_string())]).into(),
                     );
                 }
-                let owner =
-                    SessionId::for_scope(context.extensions.get::<axum::http::request::Parts>());
+                let owner = SessionId::for_task_scope(
+                    context.extensions.get::<axum::http::request::Parts>(),
+                )?;
+                if server.in_flight_tasks(&owner) >= server.inner.task_limit {
+                    return Ok(CallToolResult::error(vec![ContentBlock::text(format!(
+                        "too many in-flight tasks for this session (limit {})",
+                        server.inner.task_limit
+                    ))])
+                    .into());
+                }
                 let task =
                     server.spawn_task(request.name.clone(), args, context, spec.clone(), owner);
                 return Ok(CallToolResponse::Task(rmcp::model::CreateTaskResult::new(
@@ -1017,11 +1068,14 @@ impl ServerHandler for McpProxyServer {
         context: RequestContext<RoleServer>,
     ) -> Result<GetTaskResult, McpError> {
         self.check_task_owner(&request.task_id, &context)?;
-        let task = self.inner.tasks.get_task(&request.task_id)?;
-        if task.status().is_terminal() {
-            self.forget_task_owner(&request.task_id);
+        match self.inner.tasks.get_task(&request.task_id) {
+            Ok(task) => Ok(GetTaskResult::new(task)),
+            Err(error) => {
+                // Expired or evicted: the id is gone for everyone.
+                self.forget_task_owner(&request.task_id);
+                Err(error)
+            }
         }
-        Ok(GetTaskResult::new(task))
     }
 
     async fn update_task(

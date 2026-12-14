@@ -88,9 +88,26 @@ pub enum ElicitationOutcome {
 ///
 /// Deliberately not tied to the originating request: that request's token is
 /// cancelled as soon as the task handle is returned, and a task outlives it.
-pub(crate) fn task_cancellation(
-    task: &TaskContext,
-) -> (CancellationToken, tokio::task::JoinHandle<()>) {
+pub(crate) struct TaskCancellation {
+    token: CancellationToken,
+    watcher: tokio::task::JoinHandle<()>,
+}
+
+impl TaskCancellation {
+    pub(crate) fn token(&self) -> CancellationToken {
+        self.token.clone()
+    }
+}
+
+// Abort on drop so the watcher stops however the call ends: normal return,
+// handler panic, or the future being dropped when the manager aborts the task.
+impl Drop for TaskCancellation {
+    fn drop(&mut self) {
+        self.watcher.abort();
+    }
+}
+
+pub(crate) fn task_cancellation(task: &TaskContext) -> TaskCancellation {
     let token = CancellationToken::new();
     let task_ct = task.clone();
     let out = token.clone();
@@ -98,7 +115,7 @@ pub(crate) fn task_cancellation(
         task_ct.cancelled().await;
         out.cancel();
     });
-    (token, watcher)
+    TaskCancellation { token, watcher }
 }
 
 /// Per-call context handed to [`ContextualToolHandler`].

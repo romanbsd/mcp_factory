@@ -120,16 +120,24 @@ impl SessionId {
 
     /// Ownership scope for a task.
     ///
-    /// The `Mcp-Session-Id` header identifies the client that created the task;
-    /// transports without one (stdio, stateless HTTP) share the single `stdio`
-    /// identity, which is also what `unsubscribe` uses there.
-    pub fn for_scope(parts: Option<&axum::http::request::Parts>) -> Self {
-        parts
-            .and_then(|parts| parts.headers.get("mcp-session-id"))
-            .and_then(|value| value.to_str().ok())
-            .filter(|value| !value.trim().is_empty())
-            .map(Self::new)
-            .unwrap_or_else(Self::stdio)
+    /// The `Mcp-Session-Id` header identifies the client that created the task.
+    /// Stateless HTTP has none, so tasks are refused there instead of letting
+    /// every client share one ownership bucket: a task result can carry
+    /// arbitrary tool output, and a foreign client must not be able to read or
+    /// cancel it. Stdio has exactly one session.
+    pub fn for_task_scope(parts: Option<&axum::http::request::Parts>) -> Result<Self, ProxyError> {
+        match parts {
+            Some(parts) => parts
+                .headers
+                .get("mcp-session-id")
+                .and_then(|value| value.to_str().ok())
+                .filter(|value| !value.trim().is_empty())
+                .map(Self::new)
+                .ok_or_else(|| {
+                    ProxyError::Validation("task-augmented calls require an Mcp-Session-Id".into())
+                }),
+            None => Ok(Self::stdio()),
+        }
     }
 
     /// Identity to use for a subscription request.

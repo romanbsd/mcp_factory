@@ -175,6 +175,13 @@ async fn optional_tool_runs_as_a_task_when_the_client_declares_it() {
         wait_terminal(&client, &create.task.task_id).await,
         TaskStatus::Completed
     );
+    // A retried poll after completion must still resolve, not look unknown.
+    let again = client
+        .peer()
+        .get_task(GetTaskParams::new(create.task.task_id.clone()))
+        .await
+        .unwrap();
+    assert_eq!(again.task.status(), TaskStatus::Completed);
     client.cancel().await.unwrap();
 }
 
@@ -286,7 +293,9 @@ async fn a_zero_ttl_is_rejected_at_build() {
     assert!(error.to_string().contains("zero TTL"), "got {error}");
 }
 
-async fn http_server() -> (std::net::SocketAddr, tokio_util::sync::CancellationToken) {
+async fn http_server(
+    legacy_sessions: bool,
+) -> (std::net::SocketAddr, tokio_util::sync::CancellationToken) {
     use rmcp::transport::streamable_http_server::session::local::LocalSessionManager;
     use rmcp::transport::streamable_http_server::tower::{
         StreamableHttpServerConfig, StreamableHttpService,
@@ -295,7 +304,7 @@ async fn http_server() -> (std::net::SocketAddr, tokio_util::sync::CancellationT
     let server = server(TaskSpec::optional().with_poll_interval_ms(10));
     let cancellation = tokio_util::sync::CancellationToken::new();
     let http_config = StreamableHttpServerConfig::default()
-        .with_legacy_session_mode(true)
+        .with_legacy_session_mode(legacy_sessions)
         .with_cancellation_token(cancellation.clone());
     let service = StreamableHttpService::new(
         move || Ok(server.clone()),
@@ -378,7 +387,7 @@ async fn http_session(addr: std::net::SocketAddr) -> String {
 
 #[tokio::test]
 async fn another_session_cannot_read_or_cancel_a_task() {
-    let (addr, cancellation) = http_server().await;
+    let (addr, cancellation) = http_server(true).await;
     let owner = http_session(addr).await;
     let other = http_session(addr).await;
     assert_ne!(owner, other);
@@ -430,4 +439,81 @@ async fn another_session_cannot_read_or_cancel_a_task() {
     );
 
     cancellation.cancel();
+}
+
+#[tokio::test]
+async fn stateless_http_refuses_task_calls() {
+    let (addr, cancellation) = http_server(false).await;
+
+    // Stateless HTTP has no session: the capability can only arrive in the
+    // request metadata, which is exactly the case the scope check must refuse.
+    let (response, _) = post(
+        addr,
+        None,
+        rpc_body(
+            2,
+            "tools/call",
+            json!({
+                "name": "echo",
+                "arguments": {},
+                "_meta": {
+                    "io.modelcontextprotocol/clientCapabilities": {
+                        "extensions": {"io.modelcontextprotocol/tasks": {}}
+                    }
+                }
+            }),
+        ),
+    )
+    .await;
+    let message = response["error"]["message"].as_str().unwrap_or_default();
+    assert!(
+        message.contains("Mcp-Session-Id"),
+        "a sessionless task call must be refused: {response}"
+    );
+
+    cancellation.cancel();
+}
+
+#[tokio::test]
+async fn in_flight_tasks_are_capped_per_session() {
+    let server = McpProxyServer::builder(common::proxy_config("http://127.0.0.1:9"))
+        .contextual_tools(&[sleeper_spec()])
+        .unwrap()
+        .task_tool("sleeper", TaskSpec::optional().with_poll_interval_ms(10))
+        .task_concurrency_limit(1)
+        .build()
+        .unwrap();
+    let (client, _server) = serve(server).await;
+
+    let first = client
+        .call_tool_once(CallToolRequestParams::new("sleeper"))
+        .await
+        .unwrap();
+    let CallToolResponse::Task(create) = first else {
+        panic!("expected a task handle");
+    };
+
+    let second = client
+        .call_tool_once(CallToolRequestParams::new("sleeper"))
+        .await
+        .unwrap();
+    match second {
+        CallToolResponse::Complete(result) => {
+            assert_eq!(result.is_error, Some(true));
+            let text = serde_json::to_string(&result.content).unwrap();
+            assert!(text.contains("too many in-flight tasks"), "{text}");
+        }
+        other => panic!("the cap must reject the second call: {other:?}"),
+    }
+
+    client
+        .peer()
+        .cancel_task(CancelTaskParams::new(create.task.task_id.clone()))
+        .await
+        .unwrap();
+    assert_eq!(
+        wait_terminal(&client, &create.task.task_id).await,
+        TaskStatus::Cancelled
+    );
+    client.cancel().await.unwrap();
 }
