@@ -118,6 +118,20 @@ impl SessionId {
         &self.0
     }
 
+    /// Ownership scope for a task.
+    ///
+    /// The `Mcp-Session-Id` header identifies the client that created the task;
+    /// transports without one (stdio, stateless HTTP) share the single `stdio`
+    /// identity, which is also what `unsubscribe` uses there.
+    pub fn for_scope(parts: Option<&axum::http::request::Parts>) -> Self {
+        parts
+            .and_then(|parts| parts.headers.get("mcp-session-id"))
+            .and_then(|value| value.to_str().ok())
+            .filter(|value| !value.trim().is_empty())
+            .map(Self::new)
+            .unwrap_or_else(Self::stdio)
+    }
+
     /// Identity to use for a subscription request.
     ///
     /// Any HTTP request carries `http::request::Parts`, so the presence of

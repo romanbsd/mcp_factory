@@ -252,3 +252,182 @@ async fn cancel_settles_the_task_as_cancelled() {
     );
     client.cancel().await.unwrap();
 }
+
+// ---- validation and ownership over real transports ----
+
+#[tokio::test]
+async fn invalid_arguments_fail_before_a_task_is_created() {
+    let (client, _server) = serve(server(TaskSpec::optional())).await;
+
+    let response = client
+        .call_tool_once(
+            CallToolRequestParams::new("echo")
+                .with_arguments(serde_json::from_value(json!({"unexpected": true})).unwrap()),
+        )
+        .await
+        .unwrap();
+    match response {
+        CallToolResponse::Complete(result) => assert_eq!(result.is_error, Some(true)),
+        other => panic!("invalid arguments must not start a task: {other:?}"),
+    }
+    client.cancel().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_zero_ttl_is_rejected_at_build() {
+    let Err(error) = McpProxyServer::builder(common::proxy_config("http://127.0.0.1:9"))
+        .custom_tools(&[echo_spec()])
+        .unwrap()
+        .task_tool("echo", TaskSpec::optional().with_ttl_ms(0))
+        .build()
+    else {
+        panic!("a zero TTL must fail the build");
+    };
+    assert!(error.to_string().contains("zero TTL"), "got {error}");
+}
+
+async fn http_server() -> (std::net::SocketAddr, tokio_util::sync::CancellationToken) {
+    use rmcp::transport::streamable_http_server::session::local::LocalSessionManager;
+    use rmcp::transport::streamable_http_server::tower::{
+        StreamableHttpServerConfig, StreamableHttpService,
+    };
+
+    let server = server(TaskSpec::optional().with_poll_interval_ms(10));
+    let cancellation = tokio_util::sync::CancellationToken::new();
+    let http_config = StreamableHttpServerConfig::default()
+        .with_legacy_session_mode(true)
+        .with_cancellation_token(cancellation.clone());
+    let service = StreamableHttpService::new(
+        move || Ok(server.clone()),
+        Arc::new(LocalSessionManager::default()),
+        http_config,
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let ct = cancellation.clone();
+    tokio::spawn(async move {
+        let app = axum::Router::new().nest_service("/mcp", service);
+        let _ = axum::serve(listener, app)
+            .with_graceful_shutdown(async move { ct.cancelled_owned().await })
+            .await;
+    });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    (addr, cancellation)
+}
+
+fn rpc_body(id: u32, method: &str, params: serde_json::Value) -> String {
+    json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}).to_string()
+}
+
+async fn post(
+    addr: std::net::SocketAddr,
+    session: Option<&str>,
+    body: String,
+) -> (serde_json::Value, Option<String>) {
+    let mut request = reqwest::Client::new()
+        .post(format!("http://{addr}/mcp"))
+        .header("Content-Type", "application/json")
+        .header("Accept", "application/json, text/event-stream");
+    if let Some(session) = session {
+        request = request.header("mcp-session-id", session);
+    }
+    let response = request.body(body).send().await.unwrap();
+    let session = response
+        .headers()
+        .get("mcp-session-id")
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_owned);
+    let body = response.text().await.unwrap();
+    let json = body
+        .lines()
+        .rev()
+        .find_map(|line| line.strip_prefix("data: "))
+        .unwrap_or(&body);
+    (
+        serde_json::from_str(json).unwrap_or(serde_json::Value::Null),
+        session,
+    )
+}
+
+async fn http_session(addr: std::net::SocketAddr) -> String {
+    let (_, session) = post(
+        addr,
+        None,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2026-07-28",
+                "capabilities": {"extensions": {"io.modelcontextprotocol/tasks": {}}},
+                "clientInfo": {"name": "task-test", "version": "1"}
+            }
+        })
+        .to_string(),
+    )
+    .await;
+    let session = session.expect("initialize must return an Mcp-Session-Id");
+    post(
+        addr,
+        Some(&session),
+        json!({"jsonrpc": "2.0", "method": "notifications/initialized"}).to_string(),
+    )
+    .await;
+    session
+}
+
+#[tokio::test]
+async fn another_session_cannot_read_or_cancel_a_task() {
+    let (addr, cancellation) = http_server().await;
+    let owner = http_session(addr).await;
+    let other = http_session(addr).await;
+    assert_ne!(owner, other);
+
+    let (created, _) = post(
+        addr,
+        Some(&owner),
+        rpc_body(2, "tools/call", json!({"name": "echo", "arguments": {}})),
+    )
+    .await;
+    let task_id = created["result"]["taskId"]
+        .as_str()
+        .expect("task handle")
+        .to_string();
+
+    let (foreign_get, _) = post(
+        addr,
+        Some(&other),
+        rpc_body(3, "tasks/get", json!({"taskId": task_id})),
+    )
+    .await;
+    assert_eq!(
+        foreign_get["error"]["code"].as_i64(),
+        Some(-32602),
+        "a foreign task get must look like an unknown task: {foreign_get}"
+    );
+
+    let (foreign_cancel, _) = post(
+        addr,
+        Some(&other),
+        rpc_body(4, "tasks/cancel", json!({"taskId": task_id})),
+    )
+    .await;
+    assert_eq!(
+        foreign_cancel["error"]["code"].as_i64(),
+        Some(-32602),
+        "a foreign cancel must not reach the task: {foreign_cancel}"
+    );
+
+    let (own_get, _) = post(
+        addr,
+        Some(&owner),
+        rpc_body(5, "tasks/get", json!({"taskId": task_id})),
+    )
+    .await;
+    assert!(
+        own_get["result"]["status"].as_str().is_some(),
+        "the owner still resolves its task: {own_get}"
+    );
+
+    cancellation.cancel();
+}

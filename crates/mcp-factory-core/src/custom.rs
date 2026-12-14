@@ -88,15 +88,17 @@ pub enum ElicitationOutcome {
 ///
 /// Deliberately not tied to the originating request: that request's token is
 /// cancelled as soon as the task handle is returned, and a task outlives it.
-pub(crate) fn task_cancellation(task: &TaskContext) -> CancellationToken {
+pub(crate) fn task_cancellation(
+    task: &TaskContext,
+) -> (CancellationToken, tokio::task::JoinHandle<()>) {
     let token = CancellationToken::new();
     let task_ct = task.clone();
     let out = token.clone();
-    tokio::spawn(async move {
+    let watcher = tokio::spawn(async move {
         task_ct.cancelled().await;
         out.cancel();
     });
-    token
+    (token, watcher)
 }
 
 /// Per-call context handed to [`ContextualToolHandler`].
@@ -120,8 +122,9 @@ impl ToolContext {
         }
     }
 
-    /// Context for a call running as a task: cancellation fires when either the
-    /// client cancels the request or `tasks/cancel` names the task.
+    /// Context for a call running as a task. Cancellation observes
+    /// `tasks/cancel` only: the originating request ends when the handle is
+    /// returned, so wiring its token in would abort every task immediately.
     pub(crate) fn for_task(
         request: RequestContext<RoleServer>,
         cancellation: CancellationToken,
@@ -146,6 +149,11 @@ impl ToolContext {
         self.cancellation.is_cancelled()
     }
 
+    /// Cancellation for the current call.
+    ///
+    /// Inline: cancelled when the client cancels the request. Task-backed: the
+    /// originating request has already finished, so this observes
+    /// `tasks/cancel` only — a disconnect does not stop the task.
     pub fn cancellation(&self) -> tokio_util::sync::CancellationToken {
         self.cancellation.clone()
     }
