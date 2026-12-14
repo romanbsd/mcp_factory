@@ -11,6 +11,7 @@ pub mod prompts;
 pub mod resources;
 pub mod rest;
 pub mod server;
+pub mod tasks;
 pub mod tools;
 pub mod transfers;
 pub mod transport;

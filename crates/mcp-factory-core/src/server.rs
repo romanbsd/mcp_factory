@@ -1,15 +1,16 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use rmcp::handler::server::ServerHandler;
 use rmcp::model::{
-    CallToolRequestParams, CallToolResponse, CallToolResult, CompleteRequestParams, CompleteResult,
-    CompletionInfo, ContentBlock, GetPromptRequestParams, GetPromptResponse, GetPromptResult,
-    JsonObject, ListPromptsResult, ListResourceTemplatesResult, ListResourcesResult,
-    ListToolsResult, MetaObject, PaginatedRequestParams, PromptsCapability,
-    ReadResourceRequestParams, ReadResourceResponse, ReadResourceResult,
-    Reference as CompletionRef, Resource, ResourceContents, ResourceTemplate, ServerCapabilities,
-    ServerConfig, SubscribeRequestParams, Tool, ToolAnnotations, UnsubscribeRequestParams,
+    CallToolRequestParams, CallToolResponse, CallToolResult, CancelTaskParams, ClientCapabilities,
+    CompleteRequestParams, CompleteResult, CompletionInfo, ContentBlock, GetPromptRequestParams,
+    GetPromptResponse, GetPromptResult, GetTaskParams, GetTaskResult, JsonObject,
+    ListPromptsResult, ListResourceTemplatesResult, ListResourcesResult, ListToolsResult,
+    MetaObject, PaginatedRequestParams, PromptsCapability, ReadResourceRequestParams,
+    ReadResourceResponse, ReadResourceResult, Reference as CompletionRef, Resource,
+    ResourceContents, ResourceTemplate, ServerCapabilities, ServerConfig, SubscribeRequestParams,
+    Task, Tool, ToolAnnotations, UnsubscribeRequestParams, UpdateTaskParams,
 };
 use rmcp::service::{NotificationContext, RequestContext, RoleServer};
 use rmcp::ErrorData as McpError;
@@ -28,6 +29,7 @@ use crate::resources::{
     ResourceNotifier, ResourcePayload, ResourceProvider, ResourceRegistry, ResourceSpec, SessionId,
 };
 use crate::rest::RestProxyExecutor;
+use crate::tasks::{TaskExit, TaskManager, TaskMode, TaskSpec};
 use crate::tools::{ExecutionKind, ToolBody, ToolRegistry, ToolResult, ToolSpec};
 
 #[derive(Clone)]
@@ -50,6 +52,14 @@ struct McpProxyServerInner {
     graphql: GraphQLProxyExecutor,
     exposed_operations: HashSet<String>,
     tool_metadata: Vec<Tool>,
+    /// Task-eligible tools, keyed by name; empty when nothing opted in.
+    task_tools: HashMap<String, TaskSpec>,
+    tasks: TaskManager,
+    /// Session that created each task. `tasks/*` only answers its owner, so one
+    /// HTTP client cannot read or cancel another's task by id.
+    task_owners: std::sync::Mutex<HashMap<String, SessionId>>,
+    /// Maximum non-terminal tasks per owner.
+    task_limit: usize,
 }
 
 pub struct McpProxyServerBuilder {
@@ -69,6 +79,8 @@ pub struct McpProxyServerBuilder {
     /// against the latter so a misspelled assignment cannot fail open.
     assigned_tools: HashSet<String>,
     offered_tools: HashSet<String>,
+    task_tools: HashMap<String, TaskSpec>,
+    task_limit: usize,
 }
 
 impl McpProxyServer {
@@ -216,13 +228,138 @@ impl McpProxyServer {
         Err(ProxyError::ToolNotFound(name.to_string()))
     }
 
+    /// Materialize a task and run the call in it.
+    ///
+    /// The task is durably observable before this returns, so the client can
+    /// poll as soon as it sees the handle.
+    fn spawn_task(
+        &self,
+        name: std::borrow::Cow<'static, str>,
+        args: Value,
+        context: RequestContext<RoleServer>,
+        spec: TaskSpec,
+        owner: SessionId,
+    ) -> Result<Task, ProxyError> {
+        // Count and insert under one guard: a check-then-act across two lock
+        // acquisitions lets concurrent calls all observe room and all spawn.
+        let mut owners = self.task_owners();
+        let manager = self.inner.tasks.clone();
+        // Prune every entry the manager no longer resolves: a session that
+        // creates tasks and never calls again would otherwise keep its entries
+        // for the process lifetime. Bounded by retained tasks, not by history.
+        owners.retain(|id, _| manager.get_task(id).is_ok());
+        let in_flight = owners
+            .iter()
+            .filter(|(_, scope)| **scope == owner)
+            .filter(|(id, _)| {
+                manager
+                    .get_task(id)
+                    .is_ok_and(|task| !task.status().is_terminal())
+            })
+            .count();
+        if in_flight >= self.inner.task_limit {
+            return Err(ProxyError::Validation(format!(
+                "too many in-flight tasks for this session (limit {})",
+                self.inner.task_limit
+            )));
+        }
+
+        let server = self.clone();
+        let task = manager.spawn(spec.options, move |task_context| {
+            Box::pin(async move {
+                // Dropping the guard aborts the watcher even if this future is
+                // dropped mid-call, which a plain `abort()` after the await
+                // would miss.
+                let cancellation = crate::custom::task_cancellation(&task_context);
+                let tool_context =
+                    ToolContext::for_task(context, cancellation.token(), task_context.clone());
+                let outcome = server
+                    .dispatch_by_name(&name, args, Some(&tool_context))
+                    .await;
+                match outcome {
+                    Ok(result) => Ok(result_to_call(result, &name)),
+                    Err(ProxyError::Cancelled(_)) => Err(TaskExit::Cancelled),
+                    Err(error) if task_context.is_cancel_requested() => {
+                        tracing::debug!(
+                            tool = %name,
+                            %error,
+                            "task cancelled; the handler error is not the outcome"
+                        );
+                        Err(TaskExit::Cancelled)
+                    }
+                    Err(error) => Err(TaskExit::Error(error.into())),
+                }
+            })
+        });
+        owners.insert(task.task_id.clone(), owner);
+        Ok(task)
+    }
+
+    fn task_owners(&self) -> std::sync::MutexGuard<'_, HashMap<String, SessionId>> {
+        self.inner
+            .task_owners
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Reject `tasks/*` for a task another session created. The id is opaque,
+    /// so a foreign id looks exactly like an unknown one.
+    fn check_task_owner(
+        &self,
+        task_id: &str,
+        context: &RequestContext<RoleServer>,
+    ) -> Result<(), McpError> {
+        let scope = SessionId::for_task_scope(
+            context.extensions.get::<axum::http::request::Parts>(),
+            self.inner.config.http_stateless,
+        );
+        let owners = self.task_owners();
+        match (owners.get(task_id), scope) {
+            (Some(owner), Ok(scope)) if *owner == scope => Ok(()),
+            _ => Err(McpError::invalid_params(
+                format!("unknown task: {task_id}"),
+                None,
+            )),
+        }
+    }
+
+    fn forget_task_owner(&self, task_id: &str) {
+        self.task_owners().remove(task_id);
+    }
+
+    /// Same validation the inline dispatch performs, without running the call.
+    fn validate_dispatch(&self, name: &str, args: &mut Value) -> Result<(), ProxyError> {
+        self.check_identity()?;
+        if self.inner.tools.get(name).is_some() || self.inner.exposed_operations.contains(name) {
+            // Normalization is idempotent, so the dispatch below reuses the
+            // caller's payload instead of a copy (arguments can carry media).
+            self.resolve_and_validate(name, args, |_| Ok(()))?;
+            return Ok(());
+        }
+        if self.inner.custom_tools.get(name).is_some()
+            || self.inner.custom_tools.get_contextual(name).is_some()
+        {
+            self.inner.custom_tools.validate(name, args)?;
+            return Ok(());
+        }
+        Err(ProxyError::ToolNotFound(name.to_string()))
+    }
+
     /// Capabilities for this registration set. Only providers that declare
     /// support get the matching flags.
     pub fn capabilities(&self) -> ServerCapabilities {
-        let mut capabilities = ServerCapabilities::builder()
+        let mut builder = ServerCapabilities::builder()
             .enable_tools()
-            .enable_resources()
-            .build();
+            .enable_resources();
+        // Stateless HTTP cannot scope a task to a session, so advertising the
+        // extension there would promise something the deployment cannot honour.
+        let tasks_available = !self.inner.task_tools.is_empty()
+            && !(self.inner.config.transport == crate::config::TransportMode::Http
+                && self.inner.config.http_stateless);
+        if tasks_available {
+            builder = builder.enable_tasks();
+        }
+        let mut capabilities = builder.build();
         if !self.inner.prompts.is_empty() {
             capabilities.prompts = Some(PromptsCapability::default());
         }
@@ -537,6 +674,8 @@ impl McpProxyServerBuilder {
             disabled_tools: HashSet::new(),
             assigned_tools: HashSet::new(),
             offered_tools: HashSet::new(),
+            task_tools: HashMap::new(),
+            task_limit: 16,
         }
     }
 
@@ -686,6 +825,32 @@ impl McpProxyServerBuilder {
         self
     }
 
+    /// Make a registered tool eligible for SEP-2663 task-augmented calls.
+    ///
+    /// The capability is advertised only when at least one tool opts in, and
+    /// `build` rejects a name that is not registered, so a typo cannot silently
+    /// disable the feature.
+    pub fn task_tool(mut self, name: impl Into<String>, spec: TaskSpec) -> Self {
+        self.task_tools.insert(name.into(), spec);
+        self
+    }
+
+    /// Register several task-eligible tools at once.
+    pub fn task_tools(mut self, tools: impl IntoIterator<Item = (String, TaskSpec)>) -> Self {
+        self.task_tools.extend(tools);
+        self
+    }
+
+    /// Cap how many non-terminal tasks one session may hold (default 16).
+    ///
+    /// A task keeps running after its originating request ends, so without a
+    /// cap a client could leave unbounded work behind by calling a task tool
+    /// repeatedly.
+    pub fn task_concurrency_limit(mut self, limit: usize) -> Self {
+        self.task_limit = limit.max(1);
+        self
+    }
+
     pub fn build(self) -> Result<McpProxyServer, ProxyError> {
         let mut unknown: Vec<_> = self
             .assigned_tools
@@ -737,6 +902,33 @@ impl McpProxyServerBuilder {
             }))
             .collect::<Result<Vec<_>, _>>()?;
         tool_metadata.sort_by(|a, b| a.name.cmp(&b.name));
+        // `tool_metadata` is already profile-filtered, so validate against every
+        // name that was offered: a tool hidden by configuration is still known,
+        // it just must not get a task entry.
+        for (name, spec) in &self.task_tools {
+            if !spec.is_enabled() {
+                return Err(ProxyError::Config(format!(
+                    "task_tool {name:?} is Forbidden; omit the call to opt out"
+                )));
+            }
+            if !self.offered_tools.contains(name) {
+                return Err(ProxyError::Config(format!(
+                    "task_tool names unknown tool {name:?}"
+                )));
+            }
+            if spec.options.ttl_ms == Some(0) {
+                return Err(ProxyError::Config(format!(
+                    "task tool {name:?} has a zero TTL; it would expire immediately"
+                )));
+            }
+        }
+        let mut task_tools: HashMap<String, TaskSpec> = HashMap::new();
+        for (name, spec) in self.task_tools {
+            if !spec.is_enabled() || self.disabled_tools.contains(&name) {
+                continue;
+            }
+            task_tools.insert(name, spec);
+        }
         // One shared client so the connection pool / TLS setup is reused across
         // auth, REST, and GraphQL calls (reqwest::Client is Arc-backed).
         // A tool call is one attempt. Redirects can change the destination or
@@ -776,6 +968,10 @@ impl McpProxyServerBuilder {
                 exposed_operations,
                 tool_metadata,
                 custom_tools: self.custom_tools,
+                task_tools,
+                tasks: TaskManager::new(),
+                task_owners: std::sync::Mutex::new(HashMap::new()),
+                task_limit: self.task_limit,
                 prompts: self.prompts,
                 resources: self.resources,
                 resource_provider: self.resource_provider,
@@ -817,7 +1013,7 @@ impl ServerHandler for McpProxyServer {
         request: CallToolRequestParams,
         context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, McpError> {
-        let args = request
+        let mut args = request
             .arguments
             .map(Value::Object)
             .unwrap_or_else(|| Value::Object(Default::default()));
@@ -828,6 +1024,48 @@ impl ServerHandler for McpProxyServer {
             .and_then(|parts| parts.extensions.get::<crate::auth::HttpIdentity>())
             .map(|identity| self.with_request_auth(identity.auth.clone()));
         let server = scoped.as_ref().unwrap_or(self);
+        if let Some(spec) = server.inner.task_tools.get(request.name.as_ref()) {
+            let declared = context
+                .client_capabilities()
+                .is_some_and(|capabilities| capabilities.supports_tasks());
+            if spec.mode == TaskMode::Required && !declared {
+                return Err(McpError::missing_required_client_capability(
+                    ClientCapabilities::builder().enable_tasks().build(),
+                ));
+            }
+            let scope = SessionId::for_task_scope(
+                context.extensions.get::<axum::http::request::Parts>(),
+                server.inner.config.http_stateless,
+            );
+            if declared {
+                match scope {
+                    Ok(owner) => {
+                        // A call the server already knows is invalid should fail
+                        // now, not as a task the client has to poll about.
+                        if let Err(error) = server.validate_dispatch(&request.name, &mut args) {
+                            return Ok(CallToolResult::error(vec![ContentBlock::text(
+                                error.to_string(),
+                            )])
+                            .into());
+                        }
+                        let task = server.spawn_task(
+                            request.name.clone(),
+                            args,
+                            context,
+                            spec.clone(),
+                            owner,
+                        )?;
+                        return Ok(CallToolResponse::Task(rmcp::model::CreateTaskResult::new(
+                            task,
+                        )));
+                    }
+                    // No session to own a task: `Optional` keeps its inline
+                    // half rather than refusing the call outright.
+                    Err(_) if spec.mode == TaskMode::Optional => {}
+                    Err(error) => return Err(error.into()),
+                }
+            }
+        }
         let tool_context = ToolContext::new(context.clone());
         match server
             .dispatch_by_name(&request.name, args, Some(&tool_context))
@@ -835,6 +1073,56 @@ impl ServerHandler for McpProxyServer {
         {
             Ok(result) => Ok(result_to_call(result, &request.name).into()),
             Err(err) => Ok(CallToolResult::error(vec![ContentBlock::text(err.to_string())]).into()),
+        }
+    }
+
+    async fn get_task(
+        &self,
+        request: GetTaskParams,
+        context: RequestContext<RoleServer>,
+    ) -> Result<GetTaskResult, McpError> {
+        self.check_task_owner(&request.task_id, &context)?;
+        match self.inner.tasks.get_task(&request.task_id) {
+            Ok(task) => Ok(GetTaskResult::new(task)),
+            Err(error) => {
+                // Expired or evicted: the id is gone for everyone.
+                self.forget_task_owner(&request.task_id);
+                Err(error)
+            }
+        }
+    }
+
+    async fn update_task(
+        &self,
+        request: UpdateTaskParams,
+        context: RequestContext<RoleServer>,
+    ) -> Result<(), McpError> {
+        self.check_task_owner(&request.task_id, &context)?;
+        match self
+            .inner
+            .tasks
+            .update_task(&request.task_id, request.input_responses)
+        {
+            Ok(()) => Ok(()),
+            Err(error) => {
+                self.forget_task_owner(&request.task_id);
+                Err(error)
+            }
+        }
+    }
+
+    async fn cancel_task(
+        &self,
+        request: CancelTaskParams,
+        context: RequestContext<RoleServer>,
+    ) -> Result<(), McpError> {
+        self.check_task_owner(&request.task_id, &context)?;
+        match self.inner.tasks.cancel_task(&request.task_id) {
+            Ok(()) => Ok(()),
+            Err(error) => {
+                self.forget_task_owner(&request.task_id);
+                Err(error)
+            }
         }
     }
 

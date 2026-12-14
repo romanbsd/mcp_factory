@@ -10,6 +10,8 @@ use serde_json::Value;
 
 use crate::error::ProxyError;
 use crate::tools::{ToolHints, ToolResult};
+use rmcp::task_manager::TaskContext;
+use tokio_util::sync::CancellationToken;
 
 /// Internal capabilities exposed to handwritten orchestration tools.
 /// Read-only calls and response streams require read-only operations; mutations
@@ -82,6 +84,46 @@ pub enum ElicitationOutcome {
     Unsupported,
 }
 
+/// Cancellation token for a task-backed call, cancelled by `tasks/cancel`.
+///
+/// Deliberately not tied to the originating request: that request's token is
+/// cancelled as soon as the task handle is returned, and a task outlives it.
+pub(crate) struct TaskCancellation {
+    token: CancellationToken,
+    watcher: tokio::task::JoinHandle<()>,
+}
+
+impl TaskCancellation {
+    pub(crate) fn token(&self) -> CancellationToken {
+        self.token.clone()
+    }
+}
+
+// Abort on drop so the watcher stops however the call ends: normal return,
+// handler panic, or the future being dropped when the manager aborts the task.
+impl Drop for TaskCancellation {
+    fn drop(&mut self) {
+        self.watcher.abort();
+    }
+}
+
+pub(crate) fn task_cancellation(task: &TaskContext) -> TaskCancellation {
+    let token = CancellationToken::new();
+    // The handle reaches the client before this future is polled, so a
+    // `tasks/cancel` may already have landed; the watcher's first await would
+    // otherwise only see future changes.
+    if task.is_cancel_requested() {
+        token.cancel();
+    }
+    let task_ct = task.clone();
+    let out = token.clone();
+    let watcher = tokio::spawn(async move {
+        task_ct.cancelled().await;
+        out.cancel();
+    });
+    TaskCancellation { token, watcher }
+}
+
 /// Per-call context handed to [`ContextualToolHandler`].
 ///
 /// Wraps the runtime request so a tool can check cancellation, report progress,
@@ -89,11 +131,33 @@ pub enum ElicitationOutcome {
 /// without any server-specific types.
 pub struct ToolContext {
     request: RequestContext<RoleServer>,
+    cancellation: CancellationToken,
+    task: Option<TaskContext>,
 }
 
 impl ToolContext {
     pub fn new(request: RequestContext<RoleServer>) -> Self {
-        Self { request }
+        let cancellation = request.ct.clone();
+        Self {
+            request,
+            cancellation,
+            task: None,
+        }
+    }
+
+    /// Context for a call running as a task. Cancellation observes
+    /// `tasks/cancel` only: the originating request ends when the handle is
+    /// returned, so wiring its token in would abort every task immediately.
+    pub(crate) fn for_task(
+        request: RequestContext<RoleServer>,
+        cancellation: CancellationToken,
+        task: TaskContext,
+    ) -> Self {
+        Self {
+            request,
+            cancellation,
+            task: Some(task),
+        }
     }
 
     pub fn peer(&self) -> &rmcp::service::Peer<RoleServer> {
@@ -105,11 +169,32 @@ impl ToolContext {
     }
 
     pub fn is_cancelled(&self) -> bool {
-        self.request.ct.is_cancelled()
+        self.cancellation.is_cancelled()
     }
 
+    /// Cancellation for the current call.
+    ///
+    /// Inline: cancelled when the client cancels the request. Task-backed: the
+    /// originating request has already finished, so this observes
+    /// `tasks/cancel` only — a disconnect does not stop the task.
     pub fn cancellation(&self) -> tokio_util::sync::CancellationToken {
-        self.request.ct.clone()
+        self.cancellation.clone()
+    }
+
+    /// The task this call is running as, if any.
+    ///
+    /// A handler can report progress text and observe cooperative cancellation
+    /// through it. Returning normally still settles a cancelled task as
+    /// completed, per SEP-2663.
+    pub fn task(&self) -> Option<&TaskContext> {
+        self.task.as_ref()
+    }
+
+    /// Update the task's status message; a no-op for an inline call.
+    pub fn report_status(&self, message: impl Into<String>) {
+        if let Some(task) = &self.task {
+            task.set_status_message(message);
+        }
     }
 
     /// True only when the client accepts the form mode this crate sends.

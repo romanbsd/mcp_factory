@@ -440,6 +440,43 @@ than just a name and input schema:
 - **Input schema** preserves `enum`, `format`, etc. (GraphQL enums become
   `{ "type": "string", "enum": [...] }`).
 
+### Long-running tools (SEP-2663)
+
+Tools whose work outlives a normal request can run as tasks. Opt in per tool:
+
+```rust
+let server = McpProxyServer::builder(config)
+    .custom_tools(&tools)?
+    .task_tool(
+        "sync_account",
+        TaskSpec::optional()
+            .with_ttl_ms(30 * 60_000)
+            .with_poll_interval_ms(500),
+    )
+    .build()?;
+```
+
+The runtime then:
+
+- advertises `io.modelcontextprotocol/tasks` only when at least one tool opted
+  in **and** the transport can scope a task (stateful HTTP or stdio), and
+  rejects a `task_tool` name that is not registered;
+- returns a `CreateTaskResult` for a task-capable client on those transports and
+  runs the call in rmcp's `TaskManager`, answering `tasks/get`, `tasks/update`
+  and `tasks/cancel` from it;
+- keeps `TaskMode::Optional` tools inline for clients that did not declare the
+  extension, and fails `TaskMode::Required` ones with `-32021`;
+- exposes `ToolContext::task()` and `ToolContext::report_status()`, so a handler
+  can report progress; `ToolContext::cancellation()` fires on `tasks/cancel`,
+  not when the originating request ends (a task outlives it).
+
+Background tasks require stateful HTTP or stdio: with `http_stateless = true`
+the extension is not advertised, `TaskMode::Optional` tools run inline even for
+a client that declared tasks, and `TaskMode::Required` tools return an error.
+
+Tasks are held in process memory: a restart loses them. Durable storage behind
+the same interface is the deployment's concern.
+
 ### Response mapping
 
 The runtime adapts each upstream response into the richest MCP result it can:

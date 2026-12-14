@@ -25,6 +25,10 @@ pub enum ProxyError {
 
     #[error("{0}")]
     Other(String),
+
+    /// The work stopped because it was cancelled, not because it failed.
+    #[error("cancelled: {0}")]
+    Cancelled(String),
 }
 
 impl From<ProxyError> for rmcp::ErrorData {

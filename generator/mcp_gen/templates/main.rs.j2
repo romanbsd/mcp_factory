@@ -61,6 +61,9 @@ async fn main() -> anyhow::Result<()> {
 {% if has_build_completion_provider %}
     let completion_provider = extensions::build_completion_provider({% if build_completion_provider_takes_config %}&config{% endif %});
 {% endif %}
+{% if has_build_task_tools %}
+    let task_tools = extensions::build_task_tools({% if build_task_tools_takes_config %}&config{% endif %});
+{% endif %}
     let server = McpProxyServer::builder(config)
 {% if has_build_auth_provider %}
         .auth_provider(auth)
@@ -81,6 +84,9 @@ async fn main() -> anyhow::Result<()> {
 {% endif %}
 {% if has_build_completion_provider %}
         .completion_provider(completion_provider)
+{% endif %}
+{% if has_build_task_tools %}
+        .task_tools(task_tools)
 {% endif %}
         .resources(&resources)?
         .build()?;
