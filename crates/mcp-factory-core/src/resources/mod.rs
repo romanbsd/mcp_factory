@@ -125,8 +125,17 @@ impl SessionId {
     /// every client share one ownership bucket: a task result can carry
     /// arbitrary tool output, and a foreign client must not be able to read or
     /// cancel it. Stdio has exactly one session.
-    pub fn for_task_scope(parts: Option<&axum::http::request::Parts>) -> Result<Self, ProxyError> {
+    pub fn for_task_scope(
+        parts: Option<&axum::http::request::Parts>,
+        stateless_http: bool,
+    ) -> Result<Self, ProxyError> {
         match parts {
+            // The header is client-supplied and a stateless server never issued
+            // it, so accepting it would let a caller pick another session's
+            // owner (e.g. "stdio").
+            Some(_) if stateless_http => Err(ProxyError::Validation(
+                "tasks are unavailable on stateless HTTP".into(),
+            )),
             Some(parts) => parts
                 .headers
                 .get("mcp-session-id")
@@ -253,6 +262,26 @@ pub trait ResourceProvider: Send + Sync {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tasks_need_a_stateful_session_on_http() {
+        let (parts, _) = axum::http::Request::builder()
+            .header("mcp-session-id", "stdio")
+            .body(())
+            .unwrap()
+            .into_parts();
+        assert!(SessionId::for_task_scope(Some(&parts), true).is_err());
+        assert_eq!(
+            SessionId::for_task_scope(Some(&parts), false)
+                .unwrap()
+                .as_str(),
+            "stdio"
+        );
+        assert_eq!(
+            SessionId::for_task_scope(None, false).unwrap().as_str(),
+            "stdio"
+        );
+    }
 
     #[test]
     fn subscriptions_need_a_session_on_http() {

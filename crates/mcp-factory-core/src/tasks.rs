@@ -30,9 +30,10 @@ pub enum TaskMode {
 /// Per-tool task configuration.
 ///
 /// The default TTL is rmcp's five minutes, which is shorter than many
-/// background operations: choose one that exceeds the expected runtime, or the
-/// task becomes unresolvable while it is still working. `build` rejects a TTL
-/// of zero.
+/// background operations. The TTL also bounds execution: once it elapses, the
+/// next task operation aborts the running work and records the task as
+/// `failed`. Choose a TTL that exceeds the expected runtime. `build` rejects a
+/// TTL of zero.
 #[derive(Clone, Debug)]
 pub struct TaskSpec {
     pub mode: TaskMode,

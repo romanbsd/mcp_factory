@@ -296,12 +296,32 @@ async fn a_zero_ttl_is_rejected_at_build() {
 async fn http_server(
     legacy_sessions: bool,
 ) -> (std::net::SocketAddr, tokio_util::sync::CancellationToken) {
+    http_server_with(legacy_sessions, false).await
+}
+
+async fn http_server_with(
+    legacy_sessions: bool,
+    stateless_config: bool,
+) -> (std::net::SocketAddr, tokio_util::sync::CancellationToken) {
     use rmcp::transport::streamable_http_server::session::local::LocalSessionManager;
     use rmcp::transport::streamable_http_server::tower::{
         StreamableHttpServerConfig, StreamableHttpService,
     };
 
-    let server = server(TaskSpec::optional().with_poll_interval_ms(10));
+    let mut config = common::proxy_config("http://127.0.0.1:9");
+    if stateless_config {
+        config.transport = mcp_factory_core::TransportMode::Http;
+        config.http_stateless = true;
+    }
+    let server = McpProxyServer::builder(config)
+        .custom_tools(&[echo_spec()])
+        .unwrap()
+        .contextual_tools(&[sleeper_spec()])
+        .unwrap()
+        .task_tool("echo", TaskSpec::optional())
+        .task_tool("sleeper", TaskSpec::optional().with_poll_interval_ms(10))
+        .build()
+        .unwrap();
     let cancellation = tokio_util::sync::CancellationToken::new();
     let http_config = StreamableHttpServerConfig::default()
         .with_legacy_session_mode(legacy_sessions)
@@ -505,6 +525,39 @@ async fn stateless_http_keeps_optional_tools_inline() {
         Some(false),
         "the inline call still runs: {response}"
     );
+
+    cancellation.cancel();
+}
+
+#[tokio::test]
+async fn stateless_http_ignores_a_client_supplied_session() {
+    let (addr, cancellation) = http_server_with(false, true).await;
+
+    // A stateless server never issued this id; accepting it would let the
+    // caller pick the stdio owner.
+    let (response, _) = post(
+        addr,
+        Some("stdio"),
+        rpc_body(
+            2,
+            "tools/call",
+            json!({
+                "name": "echo",
+                "arguments": {},
+                "_meta": {
+                    "io.modelcontextprotocol/clientCapabilities": {
+                        "extensions": {"io.modelcontextprotocol/tasks": {}}
+                    }
+                }
+            }),
+        ),
+    )
+    .await;
+    assert!(
+        response["result"]["resultType"].is_null(),
+        "no task handle on stateless HTTP: {response}"
+    );
+    assert_eq!(response["result"]["isError"].as_bool(), Some(false));
 
     cancellation.cancel();
 }

@@ -244,9 +244,10 @@ impl McpProxyServer {
         // acquisitions lets concurrent calls all observe room and all spawn.
         let mut owners = self.task_owners();
         let manager = self.inner.tasks.clone();
-        // Prune only this session's dead entries; other sessions' tasks are
-        // their own business.
-        owners.retain(|id, scope| *scope != owner || manager.get_task(id).is_ok());
+        // Prune every entry the manager no longer resolves: a session that
+        // creates tasks and never calls again would otherwise keep its entries
+        // for the process lifetime. Bounded by retained tasks, not by history.
+        owners.retain(|id, _| manager.get_task(id).is_ok());
         let in_flight = owners
             .iter()
             .filter(|(_, scope)| **scope == owner)
@@ -308,8 +309,10 @@ impl McpProxyServer {
         task_id: &str,
         context: &RequestContext<RoleServer>,
     ) -> Result<(), McpError> {
-        let scope =
-            SessionId::for_task_scope(context.extensions.get::<axum::http::request::Parts>());
+        let scope = SessionId::for_task_scope(
+            context.extensions.get::<axum::http::request::Parts>(),
+            self.inner.config.http_stateless,
+        );
         let owners = self.task_owners();
         match (owners.get(task_id), scope) {
             (Some(owner), Ok(scope)) if *owner == scope => Ok(()),
@@ -1030,8 +1033,10 @@ impl ServerHandler for McpProxyServer {
                     ClientCapabilities::builder().enable_tasks().build(),
                 ));
             }
-            let scope =
-                SessionId::for_task_scope(context.extensions.get::<axum::http::request::Parts>());
+            let scope = SessionId::for_task_scope(
+                context.extensions.get::<axum::http::request::Parts>(),
+                server.inner.config.http_stateless,
+            );
             if declared {
                 match scope {
                     Ok(owner) => {
