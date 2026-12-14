@@ -239,9 +239,32 @@ impl McpProxyServer {
         context: RequestContext<RoleServer>,
         spec: TaskSpec,
         owner: SessionId,
-    ) -> Task {
+    ) -> Result<Task, ProxyError> {
+        // Count and insert under one guard: a check-then-act across two lock
+        // acquisitions lets concurrent calls all observe room and all spawn.
+        let mut owners = self.task_owners();
+        let manager = self.inner.tasks.clone();
+        // Prune only this session's dead entries; other sessions' tasks are
+        // their own business.
+        owners.retain(|id, scope| *scope != owner || manager.get_task(id).is_ok());
+        let in_flight = owners
+            .iter()
+            .filter(|(_, scope)| **scope == owner)
+            .filter(|(id, _)| {
+                manager
+                    .get_task(id)
+                    .is_ok_and(|task| !task.status().is_terminal())
+            })
+            .count();
+        if in_flight >= self.inner.task_limit {
+            return Err(ProxyError::Validation(format!(
+                "too many in-flight tasks for this session (limit {})",
+                self.inner.task_limit
+            )));
+        }
+
         let server = self.clone();
-        let task = self.inner.tasks.spawn(spec.options, move |task_context| {
+        let task = manager.spawn(spec.options, move |task_context| {
             Box::pin(async move {
                 // Dropping the guard aborts the watcher even if this future is
                 // dropped mid-call, which a plain `abort()` after the await
@@ -267,38 +290,15 @@ impl McpProxyServer {
                 }
             })
         });
-        {
-            let mut owners = self
-                .inner
-                .task_owners
-                .lock()
-                .expect("task owner lock poisoned");
-            owners.insert(task.task_id.clone(), owner);
-            // Drop entries the manager no longer knows: that is the only signal
-            // we get that a task expired or was evicted. Bounded by retained
-            // terminal tasks, not by every task ever created.
-            owners.retain(|id, _| self.inner.tasks.get_task(id).is_ok());
-        }
-        task
+        owners.insert(task.task_id.clone(), owner);
+        Ok(task)
     }
 
-    /// Non-terminal tasks this owner already holds.
-    fn in_flight_tasks(&self, owner: &SessionId) -> usize {
-        let owners = self
-            .inner
+    fn task_owners(&self) -> std::sync::MutexGuard<'_, HashMap<String, SessionId>> {
+        self.inner
             .task_owners
             .lock()
-            .expect("task owner lock poisoned");
-        owners
-            .iter()
-            .filter(|(_, scope)| *scope == owner)
-            .filter(|(id, _)| {
-                self.inner
-                    .tasks
-                    .get_task(id)
-                    .is_ok_and(|task| !task.status().is_terminal())
-            })
-            .count()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
     /// Reject `tasks/*` for a task another session created. The id is opaque,
@@ -310,11 +310,7 @@ impl McpProxyServer {
     ) -> Result<(), McpError> {
         let scope =
             SessionId::for_task_scope(context.extensions.get::<axum::http::request::Parts>());
-        let owners = self
-            .inner
-            .task_owners
-            .lock()
-            .expect("task owner lock poisoned");
+        let owners = self.task_owners();
         match (owners.get(task_id), scope) {
             (Some(owner), Ok(scope)) if *owner == scope => Ok(()),
             _ => Err(McpError::invalid_params(
@@ -325,19 +321,16 @@ impl McpProxyServer {
     }
 
     fn forget_task_owner(&self, task_id: &str) {
-        self.inner
-            .task_owners
-            .lock()
-            .expect("task owner lock poisoned")
-            .remove(task_id);
+        self.task_owners().remove(task_id);
     }
 
     /// Same validation the inline dispatch performs, without running the call.
-    fn validate_dispatch(&self, name: &str, args: &Value) -> Result<(), ProxyError> {
+    fn validate_dispatch(&self, name: &str, args: &mut Value) -> Result<(), ProxyError> {
         self.check_identity()?;
         if self.inner.tools.get(name).is_some() || self.inner.exposed_operations.contains(name) {
-            let mut args = args.clone();
-            self.resolve_and_validate(name, &mut args, |_| Ok(()))?;
+            // Normalization is idempotent, so the dispatch below reuses the
+            // caller's payload instead of a copy (arguments can carry media).
+            self.resolve_and_validate(name, args, |_| Ok(()))?;
             return Ok(());
         }
         if self.inner.custom_tools.get(name).is_some()
@@ -355,7 +348,12 @@ impl McpProxyServer {
         let mut builder = ServerCapabilities::builder()
             .enable_tools()
             .enable_resources();
-        if !self.inner.task_tools.is_empty() {
+        // Stateless HTTP cannot scope a task to a session, so advertising the
+        // extension there would promise something the deployment cannot honour.
+        let tasks_available = !self.inner.task_tools.is_empty()
+            && !(self.inner.config.transport == crate::config::TransportMode::Http
+                && self.inner.config.http_stateless);
+        if tasks_available {
             builder = builder.enable_tasks();
         }
         let mut capabilities = builder.build();
@@ -905,6 +903,11 @@ impl McpProxyServerBuilder {
         // name that was offered: a tool hidden by configuration is still known,
         // it just must not get a task entry.
         for (name, spec) in &self.task_tools {
+            if !spec.is_enabled() {
+                return Err(ProxyError::Config(format!(
+                    "task_tool {name:?} is Forbidden; omit the call to opt out"
+                )));
+            }
             if !self.offered_tools.contains(name) {
                 return Err(ProxyError::Config(format!(
                     "task_tool names unknown tool {name:?}"
@@ -1007,7 +1010,7 @@ impl ServerHandler for McpProxyServer {
         request: CallToolRequestParams,
         context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, McpError> {
-        let args = request
+        let mut args = request
             .arguments
             .map(Value::Object)
             .unwrap_or_else(|| Value::Object(Default::default()));
@@ -1027,29 +1030,35 @@ impl ServerHandler for McpProxyServer {
                     ClientCapabilities::builder().enable_tasks().build(),
                 ));
             }
+            let scope =
+                SessionId::for_task_scope(context.extensions.get::<axum::http::request::Parts>());
             if declared {
-                // A call the server already knows is invalid should fail now,
-                // not as a task the client has to poll to learn about.
-                if let Err(error) = server.validate_dispatch(&request.name, &args) {
-                    return Ok(
-                        CallToolResult::error(vec![ContentBlock::text(error.to_string())]).into(),
-                    );
+                match scope {
+                    Ok(owner) => {
+                        // A call the server already knows is invalid should fail
+                        // now, not as a task the client has to poll about.
+                        if let Err(error) = server.validate_dispatch(&request.name, &mut args) {
+                            return Ok(CallToolResult::error(vec![ContentBlock::text(
+                                error.to_string(),
+                            )])
+                            .into());
+                        }
+                        let task = server.spawn_task(
+                            request.name.clone(),
+                            args,
+                            context,
+                            spec.clone(),
+                            owner,
+                        )?;
+                        return Ok(CallToolResponse::Task(rmcp::model::CreateTaskResult::new(
+                            task,
+                        )));
+                    }
+                    // No session to own a task: `Optional` keeps its inline
+                    // half rather than refusing the call outright.
+                    Err(_) if spec.mode == TaskMode::Optional => {}
+                    Err(error) => return Err(error.into()),
                 }
-                let owner = SessionId::for_task_scope(
-                    context.extensions.get::<axum::http::request::Parts>(),
-                )?;
-                if server.in_flight_tasks(&owner) >= server.inner.task_limit {
-                    return Ok(CallToolResult::error(vec![ContentBlock::text(format!(
-                        "too many in-flight tasks for this session (limit {})",
-                        server.inner.task_limit
-                    ))])
-                    .into());
-                }
-                let task =
-                    server.spawn_task(request.name.clone(), args, context, spec.clone(), owner);
-                return Ok(CallToolResponse::Task(rmcp::model::CreateTaskResult::new(
-                    task,
-                )));
             }
         }
         let tool_context = ToolContext::new(context.clone());
@@ -1084,9 +1093,17 @@ impl ServerHandler for McpProxyServer {
         context: RequestContext<RoleServer>,
     ) -> Result<(), McpError> {
         self.check_task_owner(&request.task_id, &context)?;
-        self.inner
+        match self
+            .inner
             .tasks
             .update_task(&request.task_id, request.input_responses)
+        {
+            Ok(()) => Ok(()),
+            Err(error) => {
+                self.forget_task_owner(&request.task_id);
+                Err(error)
+            }
+        }
     }
 
     async fn cancel_task(
@@ -1095,7 +1112,13 @@ impl ServerHandler for McpProxyServer {
         context: RequestContext<RoleServer>,
     ) -> Result<(), McpError> {
         self.check_task_owner(&request.task_id, &context)?;
-        self.inner.tasks.cancel_task(&request.task_id)
+        match self.inner.tasks.cancel_task(&request.task_id) {
+            Ok(()) => Ok(()),
+            Err(error) => {
+                self.forget_task_owner(&request.task_id);
+                Err(error)
+            }
+        }
     }
 
     async fn complete(

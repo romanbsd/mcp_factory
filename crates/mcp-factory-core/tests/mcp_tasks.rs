@@ -427,10 +427,41 @@ async fn another_session_cannot_read_or_cancel_a_task() {
         "a foreign cancel must not reach the task: {foreign_cancel}"
     );
 
+    let (foreign_update, _) = post(
+        addr,
+        Some(&other),
+        rpc_body(
+            5,
+            "tasks/update",
+            json!({"taskId": task_id, "inputResponses": {}}),
+        ),
+    )
+    .await;
+    assert_eq!(
+        foreign_update["error"]["code"].as_i64(),
+        Some(-32602),
+        "a foreign update must not reach the task: {foreign_update}"
+    );
+
+    let (own_update, _) = post(
+        addr,
+        Some(&owner),
+        rpc_body(
+            6,
+            "tasks/update",
+            json!({"taskId": task_id, "inputResponses": {}}),
+        ),
+    )
+    .await;
+    assert!(
+        own_update.get("error").is_none(),
+        "the owner may update its task: {own_update}"
+    );
+
     let (own_get, _) = post(
         addr,
         Some(&owner),
-        rpc_body(5, "tasks/get", json!({"taskId": task_id})),
+        rpc_body(7, "tasks/get", json!({"taskId": task_id})),
     )
     .await;
     assert!(
@@ -442,7 +473,7 @@ async fn another_session_cannot_read_or_cancel_a_task() {
 }
 
 #[tokio::test]
-async fn stateless_http_refuses_task_calls() {
+async fn stateless_http_keeps_optional_tools_inline() {
     let (addr, cancellation) = http_server(false).await;
 
     // Stateless HTTP has no session: the capability can only arrive in the
@@ -465,13 +496,44 @@ async fn stateless_http_refuses_task_calls() {
         ),
     )
     .await;
-    let message = response["error"]["message"].as_str().unwrap_or_default();
     assert!(
-        message.contains("Mcp-Session-Id"),
-        "a sessionless task call must be refused: {response}"
+        response.get("error").is_none(),
+        "Optional must fall back to inline without a session: {response}"
+    );
+    assert_eq!(
+        response["result"]["isError"].as_bool(),
+        Some(false),
+        "the inline call still runs: {response}"
     );
 
     cancellation.cancel();
+}
+
+#[tokio::test]
+async fn stateless_http_does_not_advertise_tasks() {
+    let mut config = common::proxy_config("http://127.0.0.1:9");
+    config.transport = mcp_factory_core::TransportMode::Http;
+    config.http_stateless = true;
+    let server = McpProxyServer::builder(config)
+        .custom_tools(&[echo_spec()])
+        .unwrap()
+        .task_tool("echo", TaskSpec::optional())
+        .build()
+        .unwrap();
+    assert!(!server.capabilities().supports_tasks());
+}
+
+#[tokio::test]
+async fn a_forbidden_task_spec_is_rejected() {
+    let Err(error) = McpProxyServer::builder(common::proxy_config("http://127.0.0.1:9"))
+        .custom_tools(&[echo_spec()])
+        .unwrap()
+        .task_tool("echo", TaskSpec::default())
+        .build()
+    else {
+        panic!("a Forbidden spec must not be accepted silently");
+    };
+    assert!(error.to_string().contains("Forbidden"), "got {error}");
 }
 
 #[tokio::test]
@@ -495,16 +557,15 @@ async fn in_flight_tasks_are_capped_per_session() {
 
     let second = client
         .call_tool_once(CallToolRequestParams::new("sleeper"))
-        .await
-        .unwrap();
-    match second {
-        CallToolResponse::Complete(result) => {
-            assert_eq!(result.is_error, Some(true));
-            let text = serde_json::to_string(&result.content).unwrap();
-            assert!(text.contains("too many in-flight tasks"), "{text}");
-        }
-        other => panic!("the cap must reject the second call: {other:?}"),
-    }
+        .await;
+    let rmcp::service::ServiceError::McpError(error) = second.unwrap_err() else {
+        panic!("the cap must reject the second call");
+    };
+    assert_eq!(error.code, ErrorCode::INVALID_PARAMS);
+    assert!(
+        error.message.contains("too many in-flight tasks"),
+        "{error:?}"
+    );
 
     client
         .peer()

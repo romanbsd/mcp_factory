@@ -109,6 +109,12 @@ impl Drop for TaskCancellation {
 
 pub(crate) fn task_cancellation(task: &TaskContext) -> TaskCancellation {
     let token = CancellationToken::new();
+    // The handle reaches the client before this future is polled, so a
+    // `tasks/cancel` may already have landed; the watcher's first await would
+    // otherwise only see future changes.
+    if task.is_cancel_requested() {
+        token.cancel();
+    }
     let task_ct = task.clone();
     let out = token.clone();
     let watcher = tokio::spawn(async move {

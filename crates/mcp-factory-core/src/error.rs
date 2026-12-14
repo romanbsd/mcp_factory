@@ -39,7 +39,6 @@ impl From<ProxyError> for rmcp::ErrorData {
             ProxyError::ToolNotFound(_)
             | ProxyError::ResourceNotFound(_)
             | ProxyError::Validation(_) => rmcp::ErrorData::invalid_params(err.to_string(), None),
-            ProxyError::Cancelled(_) => rmcp::ErrorData::internal_error(err.to_string(), None),
             _ => rmcp::ErrorData::internal_error(err.to_string(), None),
         }
     }
