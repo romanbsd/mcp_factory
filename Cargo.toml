@@ -17,7 +17,7 @@ authors = ["MCP Factory Contributors"]
 [workspace.dependencies]
 mcp-factory-core = { path = "crates/mcp-factory-core" }
 mcp-factory-provider-auth = { path = "crates/mcp-factory-provider-auth", default-features = false }
-rmcp = { version = "3.13", features = [
+rmcp = { version = "3.16", features = [
     "server",
     "schemars",
     "transport-io",
@@ -45,7 +45,7 @@ thiserror = "2"
 anyhow = "1"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
-jsonschema = "0.66.0"
+jsonschema = "0.66.1"
 percent-encoding = "2"
 base64 = "0.23"
 toml = "1.2"
