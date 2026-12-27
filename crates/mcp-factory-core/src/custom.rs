@@ -304,9 +304,8 @@ pub(crate) enum CustomHandler {
 }
 
 pub(crate) struct RegisteredCustomTool {
-    pub description: String,
-    pub input_schema: Value,
-    pub hints: ToolHints,
+    pub metadata: rmcp::model::Tool,
+    pub read_only: Option<bool>,
     pub handler: CustomHandler,
     validator: jsonschema::Validator,
 }
@@ -338,9 +337,13 @@ impl CustomToolRegistry {
         };
         let validator = compile_validator(name, input_schema, hints)?;
         slot.insert(RegisteredCustomTool {
-            description: description.into(),
-            input_schema: input_schema.clone(),
-            hints: hints.clone(),
+            metadata: crate::tools::metadata_to_rmcp(
+                name,
+                description,
+                input_schema.clone(),
+                hints.clone(),
+            )?,
+            read_only: hints.read_only,
             handler,
             validator,
         });
@@ -351,8 +354,8 @@ impl CustomToolRegistry {
         self.tools.get(name)
     }
 
-    pub(crate) fn iter(&self) -> impl Iterator<Item = (&String, &RegisteredCustomTool)> {
-        self.tools.iter()
+    pub(crate) fn iter(&self) -> impl Iterator<Item = &RegisteredCustomTool> {
+        self.tools.values()
     }
 
     pub(crate) fn contains(&self, name: &str) -> bool {

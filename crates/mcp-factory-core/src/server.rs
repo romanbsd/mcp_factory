@@ -10,8 +10,8 @@ use rmcp::model::{
     ListPromptsResult, ListResourceTemplatesResult, ListResourcesResult, ListToolsResult,
     MetaObject, PaginatedRequestParams, PromptsCapability, ReadResourceRequestParams,
     ReadResourceResponse, ReadResourceResult, Resource, ResourceContents, ResourceTemplate,
-    ServerCapabilities, ServerConfig, SubscribeRequestParams, Task, Tool, ToolAnnotations,
-    UnsubscribeRequestParams, UpdateTaskParams,
+    ServerCapabilities, ServerConfig, SubscribeRequestParams, Task, Tool, UnsubscribeRequestParams,
+    UpdateTaskParams,
 };
 use rmcp::service::{NotificationContext, RequestContext, RoleServer};
 use rmcp::ErrorData as McpError;
@@ -31,8 +31,10 @@ use crate::resources::{
     ResourceNotifier, ResourcePayload, ResourceProvider, ResourceRegistry, ResourceSpec, SessionId,
 };
 use crate::rest::RestProxyExecutor;
-use crate::tasks::{TaskExit, TaskManager, TaskMode, TaskSpec};
-use crate::tools::{ExecutionKind, ToolBody, ToolRegistry, ToolResult, ToolSpec};
+use crate::tasks::{TaskExit, TaskManager, TaskMode, TaskSessions, TaskSpec};
+use crate::tools::{
+    ExecutableTool, ExecutionKind, RegisteredTool, ToolBody, ToolRegistry, ToolResult, ToolSpec,
+};
 
 #[derive(Clone)]
 pub struct McpProxyServer {
@@ -48,7 +50,7 @@ struct PreparedCall {
 }
 
 enum CallTarget {
-    Generated(Arc<ToolSpec>),
+    Generated(Arc<ExecutableTool>),
     Custom {
         handler: CustomHandler,
         allow_mutation: bool,
@@ -58,7 +60,7 @@ enum CallTarget {
 struct McpProxyServerInner {
     auth: Arc<dyn crate::auth::AuthProvider>,
     config: ProxyConfig,
-    tools: ToolRegistry,
+    tools: HashMap<String, RegisteredTool>,
     operations: OperationRegistry,
     custom_tools: CustomToolRegistry,
     prompts: PromptRegistry,
@@ -71,10 +73,7 @@ struct McpProxyServerInner {
     tool_metadata: Vec<Tool>,
     /// Task-eligible tools, keyed by name; empty when nothing opted in.
     task_tools: HashMap<String, TaskSpec>,
-    tasks: TaskManager,
-    /// Session that created each task. `tasks/*` only answers its owner, so one
-    /// HTTP client cannot read or cancel another's task by id.
-    task_owners: std::sync::Mutex<HashMap<String, SessionId>>,
+    tasks: TaskSessions,
     /// Maximum non-terminal tasks per owner.
     task_limit: usize,
 }
@@ -128,17 +127,10 @@ impl McpProxyServer {
         }
         Ok(())
     }
-    fn rest(&self) -> RestProxyExecutor {
-        match &self.request_auth {
-            Some(auth) => self.inner.rest.with_auth(auth.clone()),
-            None => self.inner.rest.clone(),
-        }
-    }
-    fn graphql(&self) -> GraphQLProxyExecutor {
-        match &self.request_auth {
-            Some(auth) => self.inner.graphql.with_auth(auth.clone()),
-            None => self.inner.graphql.clone(),
-        }
+    fn effective_auth(&self) -> &dyn crate::auth::AuthProvider {
+        self.request_auth
+            .as_deref()
+            .unwrap_or(self.inner.auth.as_ref())
     }
 
     pub fn config(&self) -> &ProxyConfig {
@@ -175,14 +167,39 @@ impl McpProxyServer {
         Ok(result.into_text())
     }
 
+    async fn open_rest(
+        &self,
+        tool: &ExecutableTool,
+        operation: &crate::rest::RestOperation,
+        args: &Value,
+    ) -> Result<reqwest::Response, ProxyError> {
+        self.inner
+            .rest
+            .open_with_auth(
+                operation,
+                tool.metadata.input_schema.get("properties"),
+                args,
+                self.effective_auth(),
+            )
+            .await
+    }
+
     async fn execute_generated(
         &self,
-        tool: &ToolSpec,
+        tool: &ExecutableTool,
         args: Value,
     ) -> Result<ToolResult, ProxyError> {
         match &tool.execution {
-            ExecutionKind::Rest(_) => self.rest().execute(tool, args).await,
-            ExecutionKind::GraphQL(_) => self.graphql().execute(tool, args).await,
+            ExecutionKind::Rest(op) => {
+                let response = self.open_rest(tool, op, &args).await?;
+                self.inner.rest.decode_response(response).await
+            }
+            ExecutionKind::GraphQL(op) => {
+                self.inner
+                    .graphql
+                    .execute_with_auth(op, &args, self.effective_auth())
+                    .await
+            }
         }
     }
 
@@ -193,29 +210,25 @@ impl McpProxyServer {
         name: &str,
         args: &mut Value,
         access: OperationAccess,
-    ) -> Result<&Arc<ToolSpec>, ProxyError> {
-        let (spec, validator) = if let Some(entry) = self.inner.tools.entry(name) {
-            access.check(&entry.spec)?;
-            (&entry.spec, &entry.validator)
+    ) -> Result<&Arc<ExecutableTool>, ProxyError> {
+        let entry = if let Some(entry) = self.inner.tools.get(name) {
+            entry
         } else {
             if matches!(access, OperationAccess::Public)
                 && !self.inner.exposed_operations.contains(name)
             {
                 return Err(ProxyError::ToolNotFound(name.into()));
             }
-            let entry = self
-                .inner
-                .operations
-                .entry(name)
-                .ok_or_else(|| ProxyError::ToolNotFound(name.into()))?;
-            let spec = entry.spec();
-            access.check(spec)?;
-            (spec, entry.ensure_schema(name)?)
+            self.inner.operations.resolve(name)?
         };
+        let spec = &entry.spec;
+        access.check(spec)?;
         if let ExecutionKind::Rest(operation) = &spec.execution {
-            operation.normalize_query_aliases(args, &spec.input_schema)?;
+            operation
+                .normalize_query_aliases(args, spec.metadata.input_schema.get("properties"))?;
         }
-        validator
+        entry
+            .validator
             .validate(args)
             .map_err(|error| ProxyError::Validation(error.to_string()))?;
         Ok(spec)
@@ -228,7 +241,7 @@ impl McpProxyServer {
             tool.validate(name, &args)?;
             CallTarget::Custom {
                 handler: tool.handler.clone(),
-                allow_mutation: tool.hints.read_only != Some(true),
+                allow_mutation: tool.read_only != Some(true),
             }
         } else {
             let spec = self.resolve_and_validate(name, &mut args, OperationAccess::Public)?;
@@ -312,77 +325,51 @@ impl McpProxyServer {
         spec: TaskSpec,
         owner: SessionId,
     ) -> Result<Task, ProxyError> {
-        // Count and insert under one guard: a check-then-act across two lock
-        // acquisitions lets concurrent calls all observe room and all spawn.
-        let mut owners = self.task_owners();
-        let manager = &self.inner.tasks;
-        let in_flight = crate::tasks::count_in_flight(manager, &mut owners, &owner);
-        if in_flight >= self.inner.task_limit {
-            return Err(ProxyError::Validation(format!(
-                "too many in-flight tasks for this session (limit {})",
-                self.inner.task_limit
-            )));
-        }
-
         let server = self.clone();
-        let task = manager.spawn(spec.options, move |task_context| {
-            Box::pin(async move {
-                // Dropping the guard aborts the watcher even if this future is
-                // dropped mid-call, which a plain `abort()` after the await
-                // would miss.
-                let cancellation = crate::custom::task_cancellation(&task_context);
-                let tool_context =
-                    ToolContext::for_task(context, cancellation.token(), task_context.clone());
-                let outcome = server.execute_call(&name, call, Some(&tool_context)).await;
-                match outcome {
-                    Ok(result) => Ok(result_to_call(result, &name)),
-                    Err(ProxyError::Cancelled(_)) => Err(TaskExit::Cancelled),
-                    Err(error) if task_context.is_cancel_requested() => {
-                        tracing::debug!(
-                            tool = %name,
-                            %error,
-                            "task cancelled; the handler error is not the outcome"
-                        );
-                        Err(TaskExit::Cancelled)
+        self.inner.tasks.spawn(
+            &owner,
+            self.inner.task_limit,
+            spec.options,
+            move |task_context| {
+                Box::pin(async move {
+                    // Dropping the guard aborts the watcher even if this future is
+                    // dropped mid-call, which a plain `abort()` after the await
+                    // would miss.
+                    let cancellation = crate::custom::task_cancellation(&task_context);
+                    let tool_context =
+                        ToolContext::for_task(context, cancellation.token(), task_context.clone());
+                    let outcome = server.execute_call(&name, call, Some(&tool_context)).await;
+                    match outcome {
+                        Ok(result) => Ok(result_to_call(result, &name)),
+                        Err(ProxyError::Cancelled(_)) => Err(TaskExit::Cancelled),
+                        Err(error) if task_context.is_cancel_requested() => {
+                            tracing::debug!(
+                                tool = %name,
+                                %error,
+                                "task cancelled; the handler error is not the outcome"
+                            );
+                            Err(TaskExit::Cancelled)
+                        }
+                        Err(error) => Err(TaskExit::Error(error.into())),
                     }
-                    Err(error) => Err(TaskExit::Error(error.into())),
-                }
-            })
-        });
-        owners.insert(task.task_id.clone(), owner);
-        Ok(task)
+                })
+            },
+        )
     }
 
-    fn task_owners(&self) -> std::sync::MutexGuard<'_, HashMap<String, SessionId>> {
-        self.inner
-            .task_owners
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-    }
-
-    /// Reject `tasks/*` for a task another session created. The id is opaque,
-    /// so a foreign id looks exactly like an unknown one.
-    fn check_task_owner(
+    /// A foreign id and an absent id are indistinguishable to the caller.
+    fn task_manager(
         &self,
         task_id: &str,
         context: &RequestContext<RoleServer>,
-    ) -> Result<(), McpError> {
-        let scope = SessionId::for_task_scope(
+    ) -> Result<TaskManager, McpError> {
+        SessionId::for_task_scope(
             context.extensions.get::<axum::http::request::Parts>(),
             self.inner.config.http_stateless,
-        );
-        let owners = self.task_owners();
-        match (owners.get(task_id), scope) {
-            (Some(owner), Ok(scope)) if *owner == scope => Ok(()),
-            _ => Err(McpError::invalid_params(
-                format!("unknown task: {task_id}"),
-                None,
-            )),
-        }
-    }
-
-    fn forget_task_owner(&self, task_id: &str) {
-        self.task_owners().remove(task_id);
+        )
+        .ok()
+        .and_then(|scope| self.inner.tasks.manager(&scope))
+        .ok_or_else(|| McpError::invalid_params(format!("unknown task: {task_id}"), None))
     }
 
     /// Capabilities for this registration set. Only providers that declare
@@ -528,18 +515,27 @@ impl McpProxyServer {
     /// Resolve content and MIME together. A miss can fall through to a provider.
     fn static_resource(&self, uri: &str) -> Option<(Cow<'_, str>, &str)> {
         if let Some(name) = uri.strip_prefix("schema://operation/") {
-            let operation = self
-                .inner
-                .operations
-                .get(name)
-                .or_else(|| self.inner.tools.get(name))?;
-            let content = serde_json::json!({
-                "name": &operation.name,
-                "description": &operation.description,
-                "inputSchema": &operation.input_schema,
-                "execution": &operation.execution,
-            });
-            return Some((Cow::Owned(content.to_string()), "application/json"));
+            let operation = match self.inner.operations.resolve(name) {
+                Ok(tool) => &tool.spec,
+                Err(ProxyError::ToolNotFound(_)) => &self.inner.tools.get(name)?.spec,
+                Err(_) => return None,
+            };
+            #[derive(serde::Serialize)]
+            #[serde(rename_all = "camelCase")]
+            struct OperationSchema<'a> {
+                name: &'a str,
+                description: Option<&'a str>,
+                input_schema: &'a JsonObject,
+                execution: &'a ExecutionKind,
+            }
+            let content = serde_json::to_string(&OperationSchema {
+                name: &operation.metadata.name,
+                description: operation.metadata.description.as_deref(),
+                input_schema: &operation.metadata.input_schema,
+                execution: &operation.execution,
+            })
+            .ok()?;
+            return Some((Cow::Owned(content), "application/json"));
         }
         let resource = self.inner.resources.get(uri)?;
         Some((Cow::Borrowed(resource.content), &resource.mime_type))
@@ -554,14 +550,14 @@ enum OperationAccess {
 }
 
 impl OperationAccess {
-    fn check(&self, tool: &ToolSpec) -> Result<(), ProxyError> {
-        let name = &tool.name;
+    fn check(&self, tool: &ExecutableTool) -> Result<(), ProxyError> {
+        let name = &tool.metadata.name;
         match self {
-            Self::ReadOnly if tool.hints.read_only != Some(true) => Err(ProxyError::Validation(
-                format!("custom tools may invoke only generated read-only tools: {name}"),
-            )),
+            Self::ReadOnly if tool.read_only != Some(true) => Err(ProxyError::Validation(format!(
+                "custom tools may invoke only generated read-only tools: {name}"
+            ))),
             Self::ReadOnlyStream
-                if tool.hints.read_only != Some(true)
+                if tool.read_only != Some(true)
                     || !matches!(tool.execution, ExecutionKind::Rest(_)) =>
             {
                 Err(ProxyError::Validation(format!(
@@ -592,7 +588,10 @@ impl OperationInvoker for McpProxyServer {
         self.check_identity()?;
         let tool =
             self.resolve_and_validate(name, &mut arguments, OperationAccess::ReadOnlyStream)?;
-        self.rest().open_response(tool, &arguments).await
+        let ExecutionKind::Rest(op) = &tool.execution else {
+            unreachable!("stream permission requires REST");
+        };
+        self.open_rest(tool, op, &arguments).await
     }
 }
 
@@ -857,23 +856,17 @@ impl McpProxyServerBuilder {
             .filter(|name| !self.disabled_tools.contains(**name))
             .map(|name| name.to_string())
             .collect();
-        let mut tool_metadata = self
-            .tools
-            .iter()
-            .map(tool_spec_to_rmcp)
-            .chain(exposed_operations.iter().map(|name| {
-                if self.tools.get(name).is_some() || self.custom_tools.contains(name) {
-                    return Err(ProxyError::DuplicateTool(name.clone()));
-                }
-                let entry = self.operations.entry(name).expect("registered descriptor");
-                // Only exposed operations compile schemas during startup.
-                entry.ensure_schema(name)?;
-                tool_spec_to_rmcp(entry.spec())
-            }))
-            .chain(self.custom_tools.iter().map(|(name, spec)| {
-                metadata_to_rmcp(name, &spec.description, &spec.input_schema, &spec.hints)
-            }))
-            .collect::<Result<Vec<_>, _>>()?;
+        let tools = self.tools.into_registered()?;
+        let mut tool_metadata = Vec::with_capacity(tools.len() + exposed_operations.len());
+        tool_metadata.extend(tools.values().map(|entry| entry.spec.metadata.clone()));
+        for name in &exposed_operations {
+            if tools.contains_key(name) || self.custom_tools.contains(name) {
+                return Err(ProxyError::DuplicateTool(name.clone()));
+            }
+            // Compile only the public catalog. Hidden operations stay lazy.
+            tool_metadata.push(self.operations.resolve(name)?.spec.metadata.clone());
+        }
+        tool_metadata.extend(self.custom_tools.iter().map(|entry| entry.metadata.clone()));
         tool_metadata.sort_by(|a, b| a.name.cmp(&b.name));
         // `tool_metadata` is already profile-filtered, so validate against every
         // name that was offered: a tool hidden by configuration is still known,
@@ -936,14 +929,13 @@ impl McpProxyServerBuilder {
             inner: Arc::new(McpProxyServerInner {
                 auth,
                 config: self.config,
-                tools: self.tools,
+                tools,
                 operations: self.operations,
                 exposed_operations,
                 tool_metadata,
                 custom_tools: self.custom_tools,
                 task_tools,
-                tasks: TaskManager::new(),
-                task_owners: std::sync::Mutex::new(HashMap::new()),
+                tasks: TaskSessions::default(),
                 task_limit: self.task_limit,
                 prompts: self.prompts,
                 resources: self.resources,
@@ -1036,15 +1028,9 @@ impl ServerHandler for McpProxyServer {
         request: GetTaskParams,
         context: RequestContext<RoleServer>,
     ) -> Result<GetTaskResult, McpError> {
-        self.check_task_owner(&request.task_id, &context)?;
-        match self.inner.tasks.get_task(&request.task_id) {
-            Ok(task) => Ok(GetTaskResult::new(task)),
-            Err(error) => {
-                // Expired or evicted: the id is gone for everyone.
-                self.forget_task_owner(&request.task_id);
-                Err(error)
-            }
-        }
+        self.task_manager(&request.task_id, &context)?
+            .get_task(&request.task_id)
+            .map(GetTaskResult::new)
     }
 
     async fn update_task(
@@ -1052,18 +1038,8 @@ impl ServerHandler for McpProxyServer {
         request: UpdateTaskParams,
         context: RequestContext<RoleServer>,
     ) -> Result<(), McpError> {
-        self.check_task_owner(&request.task_id, &context)?;
-        match self
-            .inner
-            .tasks
+        self.task_manager(&request.task_id, &context)?
             .update_task(&request.task_id, request.input_responses)
-        {
-            Ok(()) => Ok(()),
-            Err(error) => {
-                self.forget_task_owner(&request.task_id);
-                Err(error)
-            }
-        }
     }
 
     async fn cancel_task(
@@ -1071,14 +1047,8 @@ impl ServerHandler for McpProxyServer {
         request: CancelTaskParams,
         context: RequestContext<RoleServer>,
     ) -> Result<(), McpError> {
-        self.check_task_owner(&request.task_id, &context)?;
-        match self.inner.tasks.cancel_task(&request.task_id) {
-            Ok(()) => Ok(()),
-            Err(error) => {
-                self.forget_task_owner(&request.task_id);
-                Err(error)
-            }
-        }
+        self.task_manager(&request.task_id, &context)?
+            .cancel_task(&request.task_id)
     }
 
     async fn complete(
@@ -1261,57 +1231,6 @@ fn body_to_content(body: ToolBody, tool_name: &str) -> ContentBlock {
     }
 }
 
-fn tool_spec_to_rmcp(spec: &ToolSpec) -> Result<Tool, ProxyError> {
-    metadata_to_rmcp(
-        &spec.name,
-        &spec.description,
-        &spec.input_schema,
-        &spec.hints,
-    )
-}
-
-fn metadata_to_rmcp(
-    name: &str,
-    description: &str,
-    input_schema: &Value,
-    hints: &crate::tools::ToolHints,
-) -> Result<Tool, ProxyError> {
-    let schema_obj = input_schema
-        .as_object()
-        .cloned()
-        .ok_or_else(|| ProxyError::Validation("tool input_schema must be an object".to_string()))?;
-    let mut tool = Tool::new(
-        name.to_string(),
-        description.to_string(),
-        Arc::new(schema_obj),
-    );
-
-    tool.title = hints.title.clone();
-    if let Some(schema) = &hints.output_schema {
-        let obj = schema.as_object().cloned().ok_or_else(|| {
-            ProxyError::Validation("tool output_schema must be an object".to_string())
-        })?;
-        tool.output_schema = Some(Arc::new(obj));
-    }
-    // Emit annotations only when at least one hint is set, so we don't override
-    // client defaults with a wall of `null`s.
-    if hints.title.is_some()
-        || hints.read_only.is_some()
-        || hints.destructive.is_some()
-        || hints.idempotent.is_some()
-        || hints.open_world.is_some()
-    {
-        tool.annotations = Some(ToolAnnotations::from_raw(
-            hints.title.clone(),
-            hints.read_only,
-            hints.destructive,
-            hints.idempotent,
-            hints.open_world,
-        ));
-    }
-    Ok(tool)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1337,6 +1256,51 @@ mod tests {
         }
     }
 
+    // Measure the process peak in a fresh release test binary to include
+    // registration, validators and the public catalog, without timing network I/O.
+    #[test]
+    #[ignore = "manual schema registration benchmark"]
+    fn bench_tool_catalog() {
+        let tools = (0..512).map(|index| {
+            let mut spec = rest_spec(ToolHints {
+                output_schema: Some(json!({"type":"object", "description": "y".repeat(16384)})),
+                ..Default::default()
+            });
+            spec.name = format!("get_{index}");
+            spec.input_schema["description"] = json!("x".repeat(16384));
+            spec
+        });
+        let start = std::time::Instant::now();
+        let server = McpProxyServer::builder(ProxyConfig::default())
+            .tools_owned(tools)
+            .unwrap()
+            .build()
+            .unwrap();
+        assert_eq!(server.tool_count(), 512);
+        println!("catalog=512 elapsed={:?}", start.elapsed());
+        std::hint::black_box(server);
+    }
+
+    #[test]
+    fn catalog_and_executor_share_schemas() {
+        let spec = rest_spec(ToolHints {
+            output_schema: Some(json!({"type":"object"})),
+            ..Default::default()
+        });
+        let server = McpProxyServer::builder(ProxyConfig::default())
+            .tools_owned([spec])
+            .unwrap()
+            .build()
+            .unwrap();
+        let catalog = &server.tool_metadata()[0];
+        let registered = &server.inner.tools["get_pet"].spec.metadata;
+        assert!(Arc::ptr_eq(&registered.input_schema, &catalog.input_schema));
+        assert!(Arc::ptr_eq(
+            registered.output_schema.as_ref().unwrap(),
+            catalog.output_schema.as_ref().unwrap()
+        ));
+    }
+
     #[test]
     fn maps_hints_to_tool_metadata() {
         let spec = rest_spec(ToolHints {
@@ -1347,7 +1311,7 @@ mod tests {
             open_world: Some(true),
             ..Default::default()
         });
-        let tool = tool_spec_to_rmcp(&spec).unwrap();
+        let tool = RegisteredTool::new(spec).unwrap().spec.metadata.clone();
         assert_eq!(tool.title.as_deref(), Some("Get pet"));
         assert!(tool.output_schema.is_some());
         let ann = tool.annotations.unwrap();
@@ -1358,7 +1322,11 @@ mod tests {
 
     #[test]
     fn no_annotations_when_no_hints() {
-        let tool = tool_spec_to_rmcp(&rest_spec(ToolHints::default())).unwrap();
+        let tool = RegisteredTool::new(rest_spec(ToolHints::default()))
+            .unwrap()
+            .spec
+            .metadata
+            .clone();
         assert!(tool.annotations.is_none());
         assert!(tool.output_schema.is_none());
     }

@@ -1,18 +1,18 @@
 //! Lightweight generated capabilities. Schemas are initialized on first use,
 //! independently of which operations are exposed over MCP.
+use crate::tools::RegisteredTool;
 use crate::{ProxyError, ToolSpec};
 use std::collections::HashMap;
-use std::sync::{Arc, OnceLock};
+use std::sync::OnceLock;
 
 #[derive(Clone, Copy)]
 pub struct OperationDescriptor {
     pub name: &'static str,
     pub build: fn() -> ToolSpec,
 }
-pub(crate) struct OperationEntry {
+struct OperationEntry {
     build: fn() -> ToolSpec,
-    spec: OnceLock<Arc<ToolSpec>>,
-    validator: OnceLock<Result<jsonschema::Validator, String>>,
+    tool: OnceLock<Result<RegisteredTool, String>>,
 }
 #[derive(Default)]
 pub(crate) struct OperationRegistry {
@@ -28,8 +28,7 @@ impl OperationRegistry {
                 descriptor.name,
                 OperationEntry {
                     build: descriptor.build,
-                    spec: OnceLock::new(),
-                    validator: OnceLock::new(),
+                    tool: OnceLock::new(),
                 },
             );
         }
@@ -38,37 +37,25 @@ impl OperationRegistry {
     pub fn names(&self) -> impl Iterator<Item = &&'static str> {
         self.entries.keys()
     }
-    pub fn entry(&self, name: &str) -> Option<&OperationEntry> {
-        self.entries.get(name)
-    }
-
-    pub fn get(&self, name: &str) -> Option<&ToolSpec> {
-        self.entry(name).map(|entry| entry.spec().as_ref())
-    }
-}
-
-impl OperationEntry {
-    pub fn spec(&self) -> &Arc<ToolSpec> {
-        self.spec.get_or_init(|| Arc::new((self.build)()))
-    }
-
-    pub fn ensure_schema(&self, name: &str) -> Result<&jsonschema::Validator, ProxyError> {
-        let spec = self.spec();
-        if spec.name != name {
+    pub fn resolve(&self, name: &str) -> Result<&RegisteredTool, ProxyError> {
+        let entry = self
+            .entries
+            .get(name)
+            .ok_or_else(|| ProxyError::ToolNotFound(name.into()))?;
+        let result = entry.tool.get_or_init(|| {
+            let spec = (entry.build)();
+            RegisteredTool::new(spec).map_err(|err| err.to_string())
+        });
+        let tool = result
+            .as_ref()
+            .map_err(|error| ProxyError::Validation(error.clone()))?;
+        if tool.spec.metadata.name != name {
             return Err(ProxyError::Config(format!(
                 "operation descriptor {name} constructed {}",
-                spec.name
+                tool.spec.metadata.name
             )));
         }
-        let validator = self.validator.get_or_init(|| {
-            jsonschema::validator_for(&spec.input_schema).map_err(|e| e.to_string())
-        });
-        match validator {
-            Ok(validator) => Ok(validator),
-            Err(error) => Err(ProxyError::Validation(format!(
-                "invalid operation schema for {name}: {error}"
-            ))),
-        }
+        Ok(tool)
     }
 }
 

@@ -89,12 +89,11 @@ impl RestOperation {
     pub(crate) fn normalize_query_aliases(
         &self,
         args: &mut Value,
-        input_schema: &Value,
+        properties: Option<&Value>,
     ) -> Result<(), ProxyError> {
         let Some(args) = args.as_object_mut() else {
             return Ok(());
         };
-        let properties = input_schema.get("properties");
         for binding in &self.params {
             if let Some(value) = self
                 .legacy_query_key(binding, args, properties)?
@@ -126,12 +125,6 @@ pub struct RestProxyExecutor {
 }
 
 impl RestProxyExecutor {
-    pub(crate) fn with_auth(&self, auth: Arc<dyn AuthProvider>) -> Self {
-        let mut executor = self.clone();
-        executor.auth = auth;
-        executor
-    }
-
     pub fn new(
         client: reqwest::Client,
         base_url: String,
@@ -163,6 +156,22 @@ impl RestProxyExecutor {
         let ExecutionKindRest(operation) = &tool.execution else {
             return Err(ProxyError::Other("expected REST execution".to_string()));
         };
+        self.open_with_auth(
+            operation,
+            tool.input_schema.get("properties"),
+            args,
+            self.auth.as_ref(),
+        )
+        .await
+    }
+
+    pub(crate) async fn open_with_auth(
+        &self,
+        operation: &RestOperation,
+        properties: Option<&Value>,
+        args: &Value,
+        auth: &dyn AuthProvider,
+    ) -> Result<reqwest::Response, ProxyError> {
         let path_template = operation
             .media
             .as_ref()
@@ -174,8 +183,8 @@ impl RestProxyExecutor {
             path_template,
             operation,
             args,
-            self.auth.as_ref(),
-            tool.input_schema.get("properties"),
+            auth,
+            properties,
         )?;
         if operation.media.is_some() {
             url.query_pairs_mut().append_pair("uploadType", "media");
@@ -187,7 +196,7 @@ impl RestProxyExecutor {
             // anything (e.g. binary downloads).
             .header(reqwest::header::ACCEPT, "application/json, */*");
 
-        request = self.auth.apply_request_auth(request).await?;
+        request = auth.apply_request_auth(request).await?;
         request = apply_headers(request, operation, args)?;
 
         let content_type = operation
@@ -213,6 +222,13 @@ impl RestProxyExecutor {
 
     pub async fn execute(&self, tool: &ToolSpec, args: Value) -> Result<ToolResult, ProxyError> {
         let response = self.open_response(tool, &args).await?;
+        self.decode_response(response).await
+    }
+
+    pub(crate) async fn decode_response(
+        &self,
+        response: reqwest::Response,
+    ) -> Result<ToolResult, ProxyError> {
         let status = response.status();
         let content_type = response
             .headers()
@@ -1098,7 +1114,7 @@ mod tests {
         operation.params[0].location = ParamLocation::QueryAlias("filters".into());
         let mut arguments = json!({"filters": ["a"]});
         operation
-            .normalize_query_aliases(&mut arguments, &json!({"type": "object"}))
+            .normalize_query_aliases(&mut arguments, None)
             .unwrap();
         assert_eq!(
             build(&operation, arguments).unwrap(),

@@ -1,7 +1,8 @@
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Map, Value};
+use serde_json::Value;
+use std::collections::BTreeMap;
 
 use crate::auth::AuthProvider;
 use crate::error::ProxyError;
@@ -22,12 +23,6 @@ pub struct GraphQLProxyExecutor {
 }
 
 impl GraphQLProxyExecutor {
-    pub(crate) fn with_auth(&self, auth: Arc<dyn AuthProvider>) -> Self {
-        let mut executor = self.clone();
-        executor.auth = auth;
-        executor
-    }
-
     pub fn new(client: reqwest::Client, base_url: String, auth: Arc<dyn AuthProvider>) -> Self {
         Self {
             client,
@@ -65,19 +60,22 @@ impl GraphQLProxyExecutor {
         operation: &GraphQLOperation,
         args: Value,
     ) -> Result<ToolResult, ProxyError> {
-        let variables = build_variables(operation, &args)?;
-        let payload = json!({
-            "query": operation.document,
-            "variables": variables,
-        });
+        self.execute_with_auth(operation, &args, self.auth.as_ref())
+            .await
+    }
 
-        let mut request = self
-            .client
-            .post(&self.base_url)
-            .header(reqwest::header::CONTENT_TYPE, "application/json")
-            .json(&payload);
-
-        request = self.auth.apply_request_auth(request).await?;
+    pub(crate) async fn execute_with_auth(
+        &self,
+        operation: &GraphQLOperation,
+        args: &Value,
+        auth: &dyn AuthProvider,
+    ) -> Result<ToolResult, ProxyError> {
+        let payload = GraphQLRequest {
+            query: &operation.document,
+            variables: variables_for(operation, args),
+        };
+        let request = self.client.post(&self.base_url).json(&payload);
+        let request = auth.apply_request_auth(request).await?;
 
         let response = request.send().await?;
         let status = response.status();
@@ -92,17 +90,28 @@ impl GraphQLProxyExecutor {
     }
 }
 
+#[derive(Serialize)]
+struct GraphQLRequest<'a> {
+    query: &'a str,
+    variables: BTreeMap<&'a str, &'a Value>,
+}
+
+// Bind only declared variables. Borrow nested values all the way to reqwest
+// and collapse repeated bindings to one key in the outgoing object.
+fn variables_for<'a>(
+    operation: &'a GraphQLOperation,
+    args: &'a Value,
+) -> BTreeMap<&'a str, &'a Value> {
+    operation
+        .variable_bindings
+        .iter()
+        .filter_map(|name| args.get(name).map(|value| (name.as_str(), value)))
+        .collect()
+}
+
 pub fn build_variables(operation: &GraphQLOperation, args: &Value) -> Result<Value, ProxyError> {
-    let Some(obj) = args.as_object() else {
-        return Ok(Value::Object(Map::new()));
-    };
-    let mut variables = Map::new();
-    for name in &operation.variable_bindings {
-        if let Some(value) = obj.get(name) {
-            variables.insert(name.clone(), value.clone());
-        }
-    }
-    Ok(Value::Object(variables))
+    serde_json::to_value(variables_for(operation, args))
+        .map_err(|error| ProxyError::Other(error.to_string()))
 }
 
 pub fn format_graphql_response(text: &str) -> Result<String, ProxyError> {
@@ -158,6 +167,32 @@ mod tests {
         };
         let vars = build_variables(&op, &json!({"id": "1", "ignored": true})).unwrap();
         assert_eq!(vars, json!({"id": "1"}));
+    }
+
+    #[test]
+    fn request_borrows_nested_variables_and_preserves_explicit_nulls() {
+        let op = GraphQLOperation {
+            document: "mutation Save { save }".into(),
+            variable_bindings: vec![
+                "filter".into(),
+                "absent".into(),
+                "filter".into(),
+                "cursor".into(),
+            ],
+        };
+        let args = json!({"filter": {"items": [1,2]}, "cursor": null, "extra": 1});
+        let variables = variables_for(&op, &args);
+        assert!(std::ptr::eq(variables["filter"], &args["filter"]));
+        let payload = GraphQLRequest {
+            query: &op.document,
+            variables,
+        };
+        assert_eq!(
+            serde_json::to_value(payload).unwrap(),
+            json!({
+                "query": op.document, "variables": {"filter": {"items": [1,2]}, "cursor": null}
+            })
+        );
     }
 
     #[test]

@@ -152,22 +152,25 @@ pub fn http_router(
                 Services::Stateless(service) => service.clone(),
                 Services::Stateful(services) => {
                     let mut services = services.lock().await;
-                    if !services.contains_key(&principal) {
-                        // Bound process state even if a defective adapter invents identities.
-                        if services.len() >= 1024 {
-                            return Ok(StatusCode::SERVICE_UNAVAILABLE.into_response());
+                    let full = services.len() >= 1024;
+                    match services.entry(principal) {
+                        std::collections::hash_map::Entry::Occupied(slot) => slot.get().clone(),
+                        std::collections::hash_map::Entry::Vacant(slot) => {
+                            // Bound process state even if a defective adapter invents identities.
+                            if full {
+                                return Ok(StatusCode::SERVICE_UNAVAILABLE.into_response());
+                            }
+                            let config = StreamableHttpServerConfig::default()
+                                .with_legacy_session_mode(true)
+                                .with_cancellation_token(cancellation);
+                            let service = StreamableHttpService::new(
+                                move || Ok(server.clone()),
+                                Arc::new(LocalSessionManager::default()),
+                                config,
+                            );
+                            slot.insert(Router::new().fallback_service(service)).clone()
                         }
-                        let config = StreamableHttpServerConfig::default()
-                            .with_legacy_session_mode(true)
-                            .with_cancellation_token(cancellation);
-                        let service = StreamableHttpService::new(
-                            move || Ok(server.clone()),
-                            Arc::new(LocalSessionManager::default()),
-                            config,
-                        );
-                        services.insert(principal.clone(), Router::new().fallback_service(service));
                     }
-                    services[&principal].clone()
                 }
             };
             service.oneshot(request).await

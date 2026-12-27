@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use rmcp::model::{Tool, ToolAnnotations};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -111,14 +112,91 @@ pub struct ToolSpec {
     pub hints: ToolHints,
 }
 
-#[derive(Default)]
-pub struct ToolRegistry {
-    tools: HashMap<String, RegisteredTool>,
+/// The executor and catalog share the same rmcp schema Arcs. Keep the
+/// authoring format (ToolSpec) out of the runtime once registration is done.
+pub(crate) struct ExecutableTool {
+    pub metadata: Tool,
+    pub execution: ExecutionKind,
+    pub read_only: Option<bool>,
 }
 
 pub(crate) struct RegisteredTool {
-    pub spec: Arc<ToolSpec>,
+    pub spec: Arc<ExecutableTool>,
     pub validator: jsonschema::Validator,
+}
+
+impl RegisteredTool {
+    pub fn new(spec: ToolSpec) -> Result<Self, ProxyError> {
+        let validator = compile_input(&spec)?;
+        Self::with_validator(spec, validator)
+    }
+
+    fn with_validator(
+        spec: ToolSpec,
+        validator: jsonschema::Validator,
+    ) -> Result<Self, ProxyError> {
+        let read_only = spec.hints.read_only;
+        let metadata =
+            metadata_to_rmcp(&spec.name, &spec.description, spec.input_schema, spec.hints)?;
+        Ok(Self {
+            spec: Arc::new(ExecutableTool {
+                metadata,
+                execution: spec.execution,
+                read_only,
+            }),
+            validator,
+        })
+    }
+}
+
+fn compile_input(tool: &ToolSpec) -> Result<jsonschema::Validator, ProxyError> {
+    jsonschema::validator_for(&tool.input_schema)
+        .map_err(|e| ProxyError::Validation(format!("invalid schema for tool {}: {e}", tool.name)))
+}
+
+pub(crate) fn metadata_to_rmcp(
+    name: &str,
+    description: &str,
+    input_schema: Value,
+    mut hints: ToolHints,
+) -> Result<Tool, ProxyError> {
+    let Value::Object(input) = input_schema else {
+        return Err(ProxyError::Validation(
+            "tool input_schema must be an object".into(),
+        ));
+    };
+    let mut tool = Tool::new(name.to_string(), description.to_string(), Arc::new(input));
+    tool.title = hints.title.clone();
+    if let Some(schema) = hints.output_schema.take() {
+        let Value::Object(output) = schema else {
+            return Err(ProxyError::Validation(
+                "tool output_schema must be an object".into(),
+            ));
+        };
+        tool.output_schema = Some(Arc::new(output));
+    }
+    // Emit annotations only when at least one hint is set, so we don't override
+    // client defaults with a wall of `null`s.
+    if hints.title.is_some()
+        || hints.read_only.is_some()
+        || hints.destructive.is_some()
+        || hints.idempotent.is_some()
+        || hints.open_world.is_some()
+    {
+        tool.annotations = Some(ToolAnnotations::from_raw(
+            hints.title,
+            hints.read_only,
+            hints.destructive,
+            hints.idempotent,
+            hints.open_world,
+        ));
+    }
+    Ok(tool)
+}
+
+#[derive(Default)]
+pub struct ToolRegistry {
+    tools: HashMap<String, (ToolSpec, jsonschema::Validator)>,
 }
 
 impl ToolRegistry {
@@ -130,23 +208,15 @@ impl ToolRegistry {
         if self.tools.contains_key(&tool.name) {
             return Err(ProxyError::DuplicateTool(tool.name.clone()));
         }
-        let validator = jsonschema::validator_for(&tool.input_schema).map_err(|e| {
-            ProxyError::Validation(format!("invalid schema for tool {}: {e}", tool.name))
-        })?;
-        self.tools.insert(
-            tool.name.clone(),
-            RegisteredTool {
-                spec: Arc::new(tool),
-                validator,
-            },
-        );
+        let validator = compile_input(&tool)?;
+        self.tools.insert(tool.name.clone(), (tool, validator));
         Ok(())
     }
 
     /// Validate args against a tool's precompiled input schema.
     pub fn validate(&self, name: &str, args: &Value) -> Result<(), ProxyError> {
-        if let Some(entry) = self.tools.get(name) {
-            if let Err(error) = entry.validator.validate(args) {
+        if let Some((_, validator)) = self.tools.get(name) {
+            if let Err(error) = validator.validate(args) {
                 return Err(ProxyError::Validation(error.to_string()));
             }
         }
@@ -164,15 +234,20 @@ impl ToolRegistry {
     }
 
     pub fn get(&self, name: &str) -> Option<&ToolSpec> {
-        self.entry(name).map(|entry| entry.spec.as_ref())
-    }
-
-    pub(crate) fn entry(&self, name: &str) -> Option<&RegisteredTool> {
-        self.tools.get(name)
+        self.tools.get(name).map(|(spec, _)| spec)
     }
 
     pub fn iter(&self) -> impl Iterator<Item = &ToolSpec> {
-        self.tools.values().map(|entry| entry.spec.as_ref())
+        self.tools.values().map(|(spec, _)| spec)
+    }
+
+    pub(crate) fn into_registered(self) -> Result<HashMap<String, RegisteredTool>, ProxyError> {
+        self.tools
+            .into_iter()
+            .map(|(name, (spec, validator))| {
+                Ok((name, RegisteredTool::with_validator(spec, validator)?))
+            })
+            .collect()
     }
 
     pub fn len(&self) -> usize {
