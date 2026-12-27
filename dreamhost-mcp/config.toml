@@ -1,0 +1,8 @@
+base_url = "https://api.dreamhost.com"
+server_name = "dreamhost-mcp"
+transport = "stdio"
+profiles = ["read", "write"]
+
+[auth]
+type = "bearer"
+env_var = "DREAMHOST_API_KEY"

@@ -1,4 +1,6 @@
 /target
+/.env
+/dreamhost-mcp/.env
 **/.venv/
 __pycache__/
 *.pyc

@@ -591,6 +591,13 @@ The runtime refreshes access tokens automatically before upstream calls when a r
 - [`examples/petstore-openapi`](examples/petstore-openapi) — OpenAPI proxy with path/query/body params
 - [`examples/graphql-example`](examples/graphql-example) — GraphQL query + mutation tools
 
+### DreamHost
+
+[DreamHost MCP](dreamhost-mcp/README.md) generates tools from DreamHost's v1
+OpenAPI reference. Both read and write tools are enabled by default.
+[Generate a DreamHost API key](https://panel.dreamhost.com/?tree=api.dashboard)
+and set `DREAMHOST_API_KEY` in `.env`.
+
 ### Google Analytics
 
 [Google Analytics MCP](google-analytics-mcp/README.md) exposes compact reporting,

@@ -1,0 +1,16 @@
+[package]
+name = "dreamhost-mcp"
+version = "0.1.0"
+edition = "2021"
+license.workspace = true
+authors.workspace = true
+description = "MCP server for the DreamHost v1 API"
+
+[dependencies]
+async-trait.workspace = true
+dotenvy = "0.15"
+reqwest.workspace = true
+mcp-factory-core.workspace = true
+tokio.workspace = true
+serde_json.workspace = true
+anyhow.workspace = true
