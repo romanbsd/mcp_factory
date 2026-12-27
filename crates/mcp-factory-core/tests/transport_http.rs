@@ -118,6 +118,13 @@ async fn start_http(
         .resource_provider(provider)
         .build()
         .unwrap();
+    serve_http(server, legacy_sessions).await
+}
+
+async fn serve_http(
+    server: McpProxyServer,
+    legacy_sessions: bool,
+) -> (std::net::SocketAddr, CancellationToken) {
     let cancellation = CancellationToken::new();
     let http_config = StreamableHttpServerConfig::default()
         .with_legacy_session_mode(legacy_sessions)
@@ -138,6 +145,39 @@ async fn start_http(
     });
     tokio::time::sleep(Duration::from_millis(100)).await;
     (addr, cancellation)
+}
+
+#[tokio::test]
+async fn rmcp_checks_annotated_tool_headers_before_dispatch() {
+    let mut tool = common::rest_get_pet_tool();
+    tool.input_schema["properties"]["petId"]["x-mcp-header"] = serde_json::json!("Pet");
+    let server = McpProxyServer::builder(common::proxy_config("http://127.0.0.1:9"))
+        .tools(&[tool])
+        .unwrap()
+        .build()
+        .unwrap();
+    let (addr, cancellation) = serve_http(server, false).await;
+    let response = reqwest::Client::new()
+        .post(format!("http://{addr}/mcp"))
+        .header("Accept", "application/json, text/event-stream")
+        .header(
+            "MCP-Protocol-Version",
+            rmcp::model::ProtocolVersion::STANDARD_HEADERS.as_str(),
+        )
+        .header("Mcp-Method", "tools/call")
+        .header("Mcp-Name", "get_pet")
+        .header("Mcp-Param-Pet", "42")
+        .json(&serde_json::json!({
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": {"name": "get_pet", "arguments": {"petId": 7}}
+        }))
+        .send()
+        .await
+        .unwrap();
+    cancellation.cancel();
+    assert_eq!(response.status(), reqwest::StatusCode::BAD_REQUEST);
+    let error = response.text().await.unwrap();
+    assert!(error.to_lowercase().contains("mcp-param-pet"), "{error}");
 }
 
 /// JSON-RPC over the streamable HTTP endpoint; returns (body, session id).

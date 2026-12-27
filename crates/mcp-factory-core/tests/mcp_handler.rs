@@ -1,19 +1,15 @@
 mod common;
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
-use mcp_factory_core::completions::{CompletionProvider, CompletionReference, CompletionRequest};
-use mcp_factory_core::prompts::{
-    user_message, PromptArgumentSpec, PromptHandler, PromptMessage, PromptSpec,
-};
-use mcp_factory_core::resources::{
-    ResourceEntry, ResourcePayload, ResourceProvider, ResourceTemplateEntry,
-};
 use mcp_factory_core::{
-    async_trait, AuthConfig, ContextualToolHandler, ContextualToolSpec, CustomToolHandler,
-    CustomToolSpec, McpProxyServer, ProxyConfig, ProxyError, ReadOnlyToolInvoker, ToolContext,
-    ToolHints, ToolResult,
+    async_trait, user_message, ArgumentInfo, AuthConfig, CompleteRequestParams, CompletionContext,
+    CompletionProvider, ContextualToolHandler, ContextualToolSpec, CustomToolHandler,
+    CustomToolSpec, McpProxyServer, Prompt, PromptArgument, PromptHandler, PromptMessage,
+    PromptReference, PromptSpec, ProxyConfig, ProxyError, ReadOnlyToolInvoker, Reference, Resource,
+    ResourcePayload, ResourceProvider, ResourceTemplate, ToolContext, ToolHints, ToolResult,
 };
+use rmcp::handler::server::ServerHandler;
 use serde_json::json;
 use wiremock::matchers::{header, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -58,6 +54,18 @@ async fn lists_and_reads_resources() {
     assert_eq!(server.tool_count(), 0);
     let content = server.read_resource_content("schema://openapi").unwrap();
     assert!(content.contains("openapi"));
+    let resource = server
+        .read_resource_content_any("schema://openapi")
+        .await
+        .unwrap();
+    let mcp_factory_core::ResourceContents::TextResourceContents {
+        text, mime_type, ..
+    } = resource
+    else {
+        panic!("expected a text resource");
+    };
+    assert_eq!(text, content);
+    assert_eq!(mime_type.as_deref(), Some("application/yaml"));
 }
 
 #[tokio::test]
@@ -83,6 +91,7 @@ async fn registers_multiple_tools() {
         .unwrap();
 
     let mut names = server.tool_names();
+    assert_eq!(server.tool_count(), names.len());
     names.sort();
     assert_eq!(names, vec!["create_pet", "get_pet"]);
 }
@@ -273,7 +282,16 @@ fn profiled_server(
             .custom_tools(&custom)?
             .tool_profiles(PET_PROFILES)?
     };
-    let mut names = builder.build()?.tool_names();
+    let server = builder.build()?;
+    for tool in server.tool_metadata() {
+        assert_eq!(server.get_tool(&tool.name).as_ref(), Some(tool));
+    }
+    assert!(server.get_tool("unknown").is_none());
+    let mut names = server.tool_names();
+    assert_eq!(
+        server.get_tool("create_pet").is_some(),
+        names.iter().any(|name| name == "create_pet")
+    );
     names.sort();
     Ok(names)
 }
@@ -458,23 +476,18 @@ struct TestProvider;
 
 #[async_trait]
 impl ResourceProvider for TestProvider {
-    fn resources(&self) -> Vec<ResourceEntry> {
-        vec![ResourceEntry {
-            uri: "test://text".into(),
-            name: "Text".into(),
-            description: "text".into(),
-            mime_type: "text/plain".into(),
-        }]
+    fn resources(&self) -> Vec<Resource> {
+        vec![Resource::new("test://text", "Text")
+            .with_description("text")
+            .with_mime_type("text/plain")
+            .with_size(5)]
     }
 
-    fn templates(&self) -> Vec<ResourceTemplateEntry> {
-        vec![ResourceTemplateEntry {
-            uri_template: "test://item/{id}".into(),
-            name: "Item".into(),
-            title: None,
-            description: "one item".into(),
-            mime_type: "application/json".into(),
-        }]
+    fn templates(&self) -> Vec<ResourceTemplate> {
+        vec![ResourceTemplate::new("test://item/{id}", "Item")
+            .with_title("Item details")
+            .with_description("one item")
+            .with_mime_type("application/json")]
     }
 
     async fn read(&self, uri: &str) -> Result<Option<ResourcePayload>, ProxyError> {
@@ -496,6 +509,7 @@ async fn provider_resources_are_read_and_templated() {
         .build()
         .unwrap();
 
+    assert_eq!(server.resource_entries()[0].size, Some(5));
     let text = server
         .read_resource_content_any("test://text")
         .await
@@ -524,6 +538,7 @@ async fn provider_resources_are_read_and_templated() {
 
     let templates = server.resource_templates();
     assert_eq!(templates.len(), 1);
+    assert_eq!(templates[0].title.as_deref(), Some("Item details"));
     assert_eq!(templates[0].uri_template, "test://item/{id}");
 
     assert!(matches!(
@@ -545,17 +560,31 @@ impl PromptHandler for EchoPrompt {
 
 #[tokio::test]
 async fn prompts_require_declared_arguments() {
-    let prompt = PromptSpec::new("echo", "echo", Arc::new(EchoPrompt))
-        .with_arguments(vec![PromptArgumentSpec::new("text").required()]);
+    let metadata = Prompt::new(
+        "echo",
+        Some("echo"),
+        Some(vec![
+            PromptArgument::new("text")
+                .with_required(true)
+                .with_title("Message"),
+            PromptArgument::new("suffix"),
+        ]),
+    )
+    .with_title("Echo text");
+    let prompt = PromptSpec::new(metadata.clone(), Arc::new(EchoPrompt));
     let server = McpProxyServer::builder(ProxyConfig::default())
         .prompts(&[prompt])
         .unwrap()
         .build()
         .unwrap();
 
-    assert_eq!(server.prompt_metadata()[0].name, "echo");
+    assert_eq!(server.prompt_metadata(), vec![metadata]);
+    assert!(server
+        .render_prompt("echo", json!({"text": "  "}))
+        .await
+        .is_err());
     let rendered = server
-        .render_prompt("echo", json!({"text": "hi"}))
+        .render_prompt("echo", json!({"text": "hi", "suffix": "!"}))
         .await
         .unwrap();
     assert_eq!(rendered.messages.len(), 1);
@@ -635,13 +664,10 @@ struct ToggleProvider {
 
 #[async_trait]
 impl ResourceProvider for ToggleProvider {
-    fn resources(&self) -> Vec<ResourceEntry> {
-        vec![ResourceEntry {
-            uri: "shared://resource".into(),
-            name: "provider copy".into(),
-            description: "collides with the static spec".into(),
-            mime_type: "text/plain".into(),
-        }]
+    fn resources(&self) -> Vec<Resource> {
+        vec![Resource::new("shared://resource", "provider copy")
+            .with_description("collides with the static spec")
+            .with_mime_type("text/plain")]
     }
 
     async fn read(&self, _uri: &str) -> Result<Option<ResourcePayload>, ProxyError> {
@@ -682,8 +708,8 @@ fn subscription_capability_follows_the_provider() {
     assert_eq!(resources.list_changed, Some(true));
 }
 
-#[test]
-fn provider_resources_do_not_duplicate_static_uris() {
+#[tokio::test]
+async fn provider_resources_do_not_duplicate_static_uris() {
     let static_spec = mcp_factory_core::ResourceSpec {
         uri: "shared://resource".into(),
         name: "static".into(),
@@ -703,14 +729,26 @@ fn provider_resources_do_not_duplicate_static_uris() {
     let entries = server.resource_entries();
     assert_eq!(entries.len(), 1);
     assert_eq!(entries[0].name, "static");
+    let content = server
+        .read_resource_content_any("shared://resource")
+        .await
+        .unwrap();
+    let mcp_factory_core::ResourceContents::TextResourceContents {
+        text, mime_type, ..
+    } = content
+    else {
+        panic!("expected static text");
+    };
+    assert_eq!(text, "static");
+    assert_eq!(mime_type.as_deref(), Some("text/plain"));
 }
 
 struct FixedCompletions;
 
 #[async_trait]
 impl CompletionProvider for FixedCompletions {
-    async fn complete(&self, request: &CompletionRequest) -> Result<Vec<String>, ProxyError> {
-        assert_eq!(request.argument, "note_id");
+    async fn complete(&self, request: &CompleteRequestParams) -> Result<Vec<String>, ProxyError> {
+        assert_eq!(request.argument.name, "note_id");
         let mut values = vec!["a".to_string(), "a".to_string(), String::new()];
         values.extend((0..150).map(|index| format!("value-{index}")));
         Ok(values)
@@ -726,14 +764,15 @@ async fn completion_results_are_deduped_and_capped() {
     assert!(server.capabilities().completions.is_some());
 
     let values = server
-        .complete_arguments(
-            CompletionReference::Prompt { name: "p".into() },
-            "note_id",
-            "",
-            Default::default(),
-        )
+        .complete_result(CompleteRequestParams::new(
+            Reference::for_prompt("p"),
+            ArgumentInfo::new("note_id", ""),
+        ))
         .await
         .unwrap();
+    assert_eq!(values.completion.total, Some(151));
+    assert_eq!(values.completion.has_more, Some(true));
+    let values = values.completion.values;
     assert_eq!(values.len(), 100);
     assert_eq!(values[0], "a");
     assert!(!values.iter().any(|value| value.is_empty()));
@@ -747,35 +786,31 @@ async fn completion_capability_is_absent_without_a_provider() {
         .unwrap();
     assert!(server.capabilities().completions.is_none());
     assert!(server
-        .complete_arguments(
-            CompletionReference::Prompt { name: "p".into() },
-            "note_id",
-            "",
-            Default::default(),
-        )
+        .complete_result(CompleteRequestParams::new(
+            Reference::for_prompt("p"),
+            ArgumentInfo::new("note_id", ""),
+        ))
         .await
         .unwrap()
+        .completion
+        .values
         .is_empty());
 }
 
-use std::sync::Mutex;
-
 struct RecordingCompletions {
-    seen: Mutex<Option<CompletionRequest>>,
+    seen: Mutex<Option<CompleteRequestParams>>,
 }
 
 #[async_trait]
 impl CompletionProvider for RecordingCompletions {
-    async fn complete(&self, request: &CompletionRequest) -> Result<Vec<String>, ProxyError> {
+    async fn complete(&self, request: &CompleteRequestParams) -> Result<Vec<String>, ProxyError> {
         *self.seen.lock().unwrap() = Some(request.clone());
         Ok((0..152).map(|index| format!("value-{index}")).collect())
     }
 }
 
 #[tokio::test]
-async fn complete_result_maps_references_and_reports_truncation() {
-    use mcp_factory_core::{ArgumentInfo, CompleteRequestParams, CompletionContext, Reference};
-
+async fn complete_result_preserves_references_and_reports_truncation() {
     let provider = Arc::new(RecordingCompletions {
         seen: Mutex::new(None),
     });
@@ -787,37 +822,21 @@ async fn complete_result_maps_references_and_reports_truncation() {
     let mut context = std::collections::HashMap::new();
     context.insert("notebook_id".to_string(), "nb".to_string());
     let request = CompleteRequestParams::new(
-        Reference::for_prompt("summarize_note"),
+        Reference::Prompt(PromptReference::new("summarize_note").with_title("Summarize note")),
         ArgumentInfo::new("note_id", "alp"),
     )
     .with_context(CompletionContext::with_arguments(context));
 
-    let result = server.complete_result(request).await.unwrap();
+    let result = server.complete_result(request.clone()).await.unwrap();
     assert_eq!(result.completion.values.len(), 100);
     assert_eq!(result.completion.total, Some(152));
     assert_eq!(result.completion.has_more, Some(true));
-    let seen = provider.seen.lock().unwrap().clone().unwrap();
-    assert_eq!(
-        seen.reference,
-        CompletionReference::Prompt {
-            name: "summarize_note".into()
-        }
-    );
-    assert_eq!(
-        seen.context.get("notebook_id").map(String::as_str),
-        Some("nb")
-    );
+    assert_eq!(provider.seen.lock().unwrap().as_ref(), Some(&request));
 
     let request = CompleteRequestParams::new(
         Reference::for_resource("upnote://tag/{tag}"),
         ArgumentInfo::new("tag", "work"),
     );
-    server.complete_result(request).await.unwrap();
-    let seen = provider.seen.lock().unwrap().clone().unwrap();
-    assert_eq!(
-        seen.reference,
-        CompletionReference::ResourceTemplate {
-            uri: "upnote://tag/{tag}".into()
-        }
-    );
+    server.complete_result(request.clone()).await.unwrap();
+    assert_eq!(provider.seen.lock().unwrap().as_ref(), Some(&request));
 }

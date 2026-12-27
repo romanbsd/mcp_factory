@@ -19,7 +19,7 @@ pub mod transport;
 pub use async_trait::async_trait;
 pub use auth::{oauth_logout, oauth_status, run_oauth_login, AuthProvider};
 pub use chrono;
-pub use completions::{CompletionProvider, CompletionReference, CompletionRequest};
+pub use completions::CompletionProvider;
 pub use config::{AuthConfig, ProxyConfig, TransportMode};
 pub use custom::{
     confirmation_schema, ContextualToolHandler, ContextualToolSpec, CustomToolHandler,
@@ -28,10 +28,9 @@ pub use custom::{
 pub use error::ProxyError;
 pub use graphql::{GraphQLOperation, GraphQLProxyExecutor};
 pub use operations::OperationDescriptor;
-pub use prompts::{user_message, PromptArgumentSpec, PromptHandler, PromptMessage, PromptSpec};
+pub use prompts::{user_message, PromptHandler, PromptMessage, PromptSpec};
 pub use resources::{
-    ResourceBody, ResourceEntry, ResourceNotifier, ResourcePayload, ResourceProvider, ResourceSpec,
-    ResourceTemplateEntry,
+    ResourceBody, ResourceNotifier, ResourcePayload, ResourceProvider, ResourceSpec,
 };
 pub use rest::{
     resolve_media_file, MediaUploadOperation, ParamBinding, ParamLocation, RestOperation,
@@ -39,7 +38,8 @@ pub use rest::{
 };
 pub use rmcp::model::{
     ArgumentInfo, CompleteRequestParams, CompleteResult, CompletionContext, ElicitationSchema,
-    ElicitationSchemaBuilder, Reference, ResourceContents,
+    ElicitationSchemaBuilder, Prompt, PromptArgument, PromptReference, Reference, Resource,
+    ResourceContents, ResourceTemplate, ResourceTemplateReference,
 };
 pub use server::McpProxyServer;
 pub use tokio_util;

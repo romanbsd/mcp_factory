@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -112,9 +113,12 @@ pub struct ToolSpec {
 
 #[derive(Default)]
 pub struct ToolRegistry {
-    tools: HashMap<String, ToolSpec>,
-    // Compiled once at registration instead of per tool call.
-    validators: HashMap<String, jsonschema::Validator>,
+    tools: HashMap<String, RegisteredTool>,
+}
+
+pub(crate) struct RegisteredTool {
+    pub spec: Arc<ToolSpec>,
+    pub validator: jsonschema::Validator,
 }
 
 impl ToolRegistry {
@@ -129,15 +133,20 @@ impl ToolRegistry {
         let validator = jsonschema::validator_for(&tool.input_schema).map_err(|e| {
             ProxyError::Validation(format!("invalid schema for tool {}: {e}", tool.name))
         })?;
-        self.validators.insert(tool.name.clone(), validator);
-        self.tools.insert(tool.name.clone(), tool);
+        self.tools.insert(
+            tool.name.clone(),
+            RegisteredTool {
+                spec: Arc::new(tool),
+                validator,
+            },
+        );
         Ok(())
     }
 
     /// Validate args against a tool's precompiled input schema.
     pub fn validate(&self, name: &str, args: &Value) -> Result<(), ProxyError> {
-        if let Some(validator) = self.validators.get(name) {
-            if let Err(error) = validator.validate(args) {
+        if let Some(entry) = self.tools.get(name) {
+            if let Err(error) = entry.validator.validate(args) {
                 return Err(ProxyError::Validation(error.to_string()));
             }
         }
@@ -155,11 +164,15 @@ impl ToolRegistry {
     }
 
     pub fn get(&self, name: &str) -> Option<&ToolSpec> {
+        self.entry(name).map(|entry| entry.spec.as_ref())
+    }
+
+    pub(crate) fn entry(&self, name: &str) -> Option<&RegisteredTool> {
         self.tools.get(name)
     }
 
     pub fn iter(&self) -> impl Iterator<Item = &ToolSpec> {
-        self.tools.values()
+        self.tools.values().map(|entry| entry.spec.as_ref())
     }
 
     pub fn len(&self) -> usize {
@@ -172,8 +185,6 @@ impl ToolRegistry {
 
     pub(crate) fn retain(&mut self, mut keep: impl FnMut(&str) -> bool) {
         self.tools.retain(|name, _| keep(name));
-        let tools = &self.tools;
-        self.validators.retain(|name, _| tools.contains_key(name));
     }
 }
 

@@ -1,18 +1,17 @@
 //! Lightweight generated capabilities. Schemas are initialized on first use,
 //! independently of which operations are exposed over MCP.
 use crate::{ProxyError, ToolSpec};
-use serde_json::Value;
 use std::collections::HashMap;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 #[derive(Clone, Copy)]
 pub struct OperationDescriptor {
     pub name: &'static str,
     pub build: fn() -> ToolSpec,
 }
-struct OperationEntry {
+pub(crate) struct OperationEntry {
     build: fn() -> ToolSpec,
-    spec: OnceLock<ToolSpec>,
+    spec: OnceLock<Arc<ToolSpec>>,
     validator: OnceLock<Result<jsonschema::Validator, String>>,
 }
 #[derive(Default)]
@@ -39,24 +38,29 @@ impl OperationRegistry {
     pub fn names(&self) -> impl Iterator<Item = &&'static str> {
         self.entries.keys()
     }
-    pub fn get(&self, name: &str) -> Option<&ToolSpec> {
-        self.entries
-            .get(name)
-            .map(|entry| entry.spec.get_or_init(entry.build))
+    pub fn entry(&self, name: &str) -> Option<&OperationEntry> {
+        self.entries.get(name)
     }
+
+    pub fn get(&self, name: &str) -> Option<&ToolSpec> {
+        self.entry(name).map(|entry| entry.spec().as_ref())
+    }
+}
+
+impl OperationEntry {
+    pub fn spec(&self) -> &Arc<ToolSpec> {
+        self.spec.get_or_init(|| Arc::new((self.build)()))
+    }
+
     pub fn ensure_schema(&self, name: &str) -> Result<&jsonschema::Validator, ProxyError> {
-        let entry = self
-            .entries
-            .get(name)
-            .ok_or_else(|| ProxyError::ToolNotFound(name.into()))?;
-        let spec = entry.spec.get_or_init(entry.build);
+        let spec = self.spec();
         if spec.name != name {
             return Err(ProxyError::Config(format!(
                 "operation descriptor {name} constructed {}",
                 spec.name
             )));
         }
-        let validator = entry.validator.get_or_init(|| {
+        let validator = self.validator.get_or_init(|| {
             jsonschema::validator_for(&spec.input_schema).map_err(|e| e.to_string())
         });
         match validator {
@@ -65,11 +69,6 @@ impl OperationRegistry {
                 "invalid operation schema for {name}: {error}"
             ))),
         }
-    }
-    pub fn validate(&self, name: &str, args: &Value) -> Result<(), ProxyError> {
-        self.ensure_schema(name)?
-            .validate(args)
-            .map_err(|e| ProxyError::Validation(e.to_string()))
     }
 }
 
@@ -80,7 +79,8 @@ mod tests {
         async_trait, CustomToolHandler, CustomToolSpec, ExecutionKind, McpProxyServer,
         OperationInvoker, ProxyConfig, RestOperation, ToolHints, ToolResult,
     };
-    use serde_json::json;
+    use rmcp::handler::server::ServerHandler;
+    use serde_json::{json, Value};
     use std::sync::{
         atomic::{AtomicUsize, Ordering},
         Arc,
@@ -198,6 +198,9 @@ mod tests {
             0,
             "discovery must not construct hidden schemas"
         );
+        assert!(server.get_tool("hidden_read").is_none());
+        assert!(server.get_tool("hidden_write").is_none());
+        assert_eq!(BUILDS.load(Ordering::SeqCst), 0);
         assert_eq!(server.tool_names(), vec!["probe"]);
         assert!(matches!(
             server.invoke_tool("hidden_read", json!({"id":"x"})).await,

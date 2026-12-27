@@ -297,105 +297,70 @@ fn compile_validator(
     Ok(validator)
 }
 
+#[derive(Clone)]
+pub(crate) enum CustomHandler {
+    Plain(Arc<dyn CustomToolHandler>),
+    Contextual(Arc<dyn ContextualToolHandler>),
+}
+
+pub(crate) struct RegisteredCustomTool {
+    pub description: String,
+    pub input_schema: Value,
+    pub hints: ToolHints,
+    pub handler: CustomHandler,
+    validator: jsonschema::Validator,
+}
+
+impl RegisteredCustomTool {
+    pub(crate) fn validate(&self, name: &str, arguments: &Value) -> Result<(), ProxyError> {
+        self.validator.validate(arguments).map_err(|error| {
+            ProxyError::Validation(format!("invalid arguments for {name}: {error}"))
+        })
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct CustomToolRegistry {
-    tools: HashMap<String, CustomToolSpec>,
-    contextual: HashMap<String, ContextualToolSpec>,
-    validators: HashMap<String, jsonschema::Validator>,
+    tools: HashMap<String, RegisteredCustomTool>,
 }
 
 impl CustomToolRegistry {
-    /// Reject duplicates and store the compiled validator; the caller then
-    /// inserts the spec into its own map.
-    fn admit(
+    pub(crate) fn register(
         &mut self,
         name: &str,
+        description: &str,
         input_schema: &Value,
         hints: &ToolHints,
+        handler: CustomHandler,
     ) -> Result<(), ProxyError> {
-        if self.contains(name) {
-            return Err(ProxyError::DuplicateTool(name.to_string()));
-        }
+        let std::collections::hash_map::Entry::Vacant(slot) = self.tools.entry(name.into()) else {
+            return Err(ProxyError::DuplicateTool(name.into()));
+        };
         let validator = compile_validator(name, input_schema, hints)?;
-        self.validators.insert(name.to_string(), validator);
+        slot.insert(RegisteredCustomTool {
+            description: description.into(),
+            input_schema: input_schema.clone(),
+            hints: hints.clone(),
+            handler,
+            validator,
+        });
         Ok(())
     }
 
-    pub(crate) fn register(&mut self, tool: CustomToolSpec) -> Result<(), ProxyError> {
-        self.admit(&tool.name, &tool.input_schema, &tool.hints)?;
-        self.tools.insert(tool.name.clone(), tool);
-        Ok(())
-    }
-
-    pub(crate) fn register_many(
-        &mut self,
-        tools: impl IntoIterator<Item = CustomToolSpec>,
-    ) -> Result<(), ProxyError> {
-        for tool in tools {
-            self.register(tool)?;
-        }
-        Ok(())
-    }
-
-    pub(crate) fn register_contextual_many(
-        &mut self,
-        tools: impl IntoIterator<Item = ContextualToolSpec>,
-    ) -> Result<(), ProxyError> {
-        for tool in tools {
-            self.register_contextual(tool)?;
-        }
-        Ok(())
-    }
-
-    pub(crate) fn register_contextual(
-        &mut self,
-        tool: ContextualToolSpec,
-    ) -> Result<(), ProxyError> {
-        self.admit(&tool.name, &tool.input_schema, &tool.hints)?;
-        self.contextual.insert(tool.name.clone(), tool);
-        Ok(())
-    }
-
-    pub(crate) fn validate(&self, name: &str, arguments: &Value) -> Result<(), ProxyError> {
-        if let Some(validator) = self.validators.get(name) {
-            validator.validate(arguments).map_err(|error| {
-                ProxyError::Validation(format!("invalid arguments for {name}: {error}"))
-            })?;
-        }
-        Ok(())
-    }
-
-    pub(crate) fn get(&self, name: &str) -> Option<&CustomToolSpec> {
+    pub(crate) fn get(&self, name: &str) -> Option<&RegisteredCustomTool> {
         self.tools.get(name)
     }
 
-    pub(crate) fn get_contextual(&self, name: &str) -> Option<&ContextualToolSpec> {
-        self.contextual.get(name)
-    }
-
-    pub(crate) fn iter(&self) -> impl Iterator<Item = &CustomToolSpec> {
-        self.tools.values()
-    }
-
-    pub(crate) fn iter_contextual(&self) -> impl Iterator<Item = &ContextualToolSpec> {
-        self.contextual.values()
-    }
-
-    pub(crate) fn len(&self) -> usize {
-        self.tools.len() + self.contextual.len()
+    pub(crate) fn iter(&self) -> impl Iterator<Item = (&String, &RegisteredCustomTool)> {
+        self.tools.iter()
     }
 
     pub(crate) fn contains(&self, name: &str) -> bool {
-        self.tools.contains_key(name) || self.contextual.contains_key(name)
+        self.tools.contains_key(name)
     }
 
     pub(crate) fn retain(&mut self, mut keep: impl FnMut(&str) -> bool) {
         self.tools.retain(|name, _| keep(name));
-        self.contextual.retain(|name, _| keep(name));
-        let tools = &self.tools;
-        let contextual = &self.contextual;
-        self.validators
-            .retain(|name, _| tools.contains_key(name) || contextual.contains_key(name));
     }
 }
 
@@ -420,38 +385,42 @@ mod tests {
         }
     }
 
-    fn spec(hints: ToolHints) -> CustomToolSpec {
-        CustomToolSpec {
-            name: "custom".to_string(),
-            description: "c".to_string(),
-            input_schema: json!({"type": "object"}),
-            hints,
-            handler: Arc::new(NoopHandler),
-        }
+    fn register(registry: &mut CustomToolRegistry, hints: ToolHints) -> Result<(), ProxyError> {
+        registry.register(
+            "custom",
+            "c",
+            &json!({"type": "object"}),
+            &hints,
+            CustomHandler::Plain(Arc::new(NoopHandler)),
+        )
     }
 
     #[test]
     fn non_object_output_schema_fails_registration() {
         let mut registry = CustomToolRegistry::default();
-        let err = registry
-            .register(spec(ToolHints {
+        let err = register(
+            &mut registry,
+            ToolHints {
                 output_schema: Some(json!("not-an-object")),
                 ..Default::default()
-            }))
-            .unwrap_err();
+            },
+        )
+        .unwrap_err();
         assert!(matches!(err, ProxyError::Validation(_)));
-        assert_eq!(registry.len(), 0);
+        assert!(!registry.contains("custom"));
     }
 
     #[test]
     fn valid_output_schema_registers() {
         let mut registry = CustomToolRegistry::default();
-        registry
-            .register(spec(ToolHints {
+        register(
+            &mut registry,
+            ToolHints {
                 output_schema: Some(json!({"type": "object"})),
                 ..Default::default()
-            }))
-            .unwrap();
-        assert_eq!(registry.len(), 1);
+            },
+        )
+        .unwrap();
+        assert!(registry.contains("custom"));
     }
 }

@@ -9,6 +9,10 @@
 //! local stdio server; a horizontally scaled HTTP deployment would need a
 //! durable store behind the same interface.
 
+use std::collections::HashMap;
+
+use crate::resources::SessionId;
+
 pub use rmcp::model::{
     CancelTaskParams, CreateTaskResult, GetTaskParams, GetTaskResult, Task, UpdateTaskParams,
 };
@@ -83,5 +87,105 @@ impl TaskSpec {
 
     pub fn is_enabled(&self) -> bool {
         self.mode != TaskMode::Forbidden
+    }
+}
+
+/// Prune expired owners and count running tasks for this session. The caller
+/// holds the ownership lock through the limit check and task registration.
+pub(crate) fn count_in_flight(
+    manager: &TaskManager,
+    owners: &mut HashMap<String, SessionId>,
+    owner: &SessionId,
+) -> usize {
+    // rmcp get_task sweeps the manager and copies the payload. Do that
+    // once per retained id, including for sessions that never poll again.
+    let mut in_flight = 0;
+    owners.retain(|id, session| {
+        let Ok(task) = manager.get_task(id) else {
+            return false;
+        };
+        if session == owner && !task.status().is_terminal() {
+            in_flight += 1;
+        }
+        true
+    });
+    in_flight
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rmcp::model::{CallToolResult, ContentBlock};
+    use std::time::{Duration, Instant};
+
+    #[tokio::test]
+    async fn admission_keeps_completed_tasks_and_prunes_missing_owners() {
+        let manager = TaskManager::new();
+        let owner = SessionId::stdio();
+        let other = SessionId::new("other");
+        let finished = manager.spawn(TaskOptions::default(), |_| {
+            Box::pin(async { Ok(CallToolResult::success(vec![])) })
+        });
+        let running = manager.spawn(TaskOptions::default(), |_| Box::pin(std::future::pending()));
+        while manager.running_task_count() > 1 {
+            tokio::task::yield_now().await;
+        }
+        let mut owners = HashMap::from([
+            (finished.task_id.clone(), owner.clone()),
+            (running.task_id.clone(), other.clone()),
+            ("expired".into(), other.clone()),
+        ]);
+        assert_eq!(count_in_flight(&manager, &mut owners, &owner), 0);
+        assert_eq!(count_in_flight(&manager, &mut owners, &other), 1);
+        assert_eq!(owners.len(), 2);
+        assert_eq!(owners.get(&finished.task_id), Some(&owner));
+        assert_eq!(owners.get(&running.task_id), Some(&other));
+        manager.shutdown();
+    }
+
+    // cargo test -p mcp-factory-core --release --lib bench_task_admission -- --ignored --nocapture
+    #[tokio::test]
+    #[ignore = "manual task admission benchmark"]
+    async fn bench_task_admission() {
+        for retained in [16, 128, 512] {
+            let manager = TaskManager::new();
+            let owner = SessionId::stdio();
+            let mut owners = HashMap::new();
+            for index in 0..retained {
+                let task = manager.spawn(TaskOptions::default(), move |_| {
+                    Box::pin(async move {
+                        if index < 8 {
+                            std::future::pending::<()>().await;
+                        }
+                        Ok(CallToolResult::success(vec![ContentBlock::text(
+                            "x".repeat(4096),
+                        )]))
+                    })
+                });
+                owners.insert(task.task_id, owner.clone());
+            }
+            while manager.running_task_count() > 8 {
+                tokio::task::yield_now().await;
+            }
+
+            let owners = std::sync::Mutex::new(owners);
+            let measure = || {
+                let start = Instant::now();
+                let count = count_in_flight(&manager, &mut owners.lock().unwrap(), &owner);
+                let elapsed = start.elapsed();
+                assert_eq!(count, 8);
+                elapsed
+            };
+            for _ in 0..5 {
+                measure();
+            }
+            let mut samples: Vec<Duration> = (0..51).map(|_| measure()).collect();
+            samples.sort_unstable();
+            println!(
+                "retained={retained} median={:?} p95={:?}",
+                samples[25], samples[48]
+            );
+            manager.shutdown();
+        }
     }
 }

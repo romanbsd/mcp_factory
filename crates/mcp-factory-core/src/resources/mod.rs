@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 
 use async_trait::async_trait;
+use rmcp::model::{Resource, ResourceTemplate};
 use rmcp::service::{Peer, RoleServer};
 use serde::{Deserialize, Serialize};
 
@@ -58,25 +59,6 @@ impl ResourceRegistry {
 // --------------------------------------------------------------------------- //
 // dynamic providers
 // --------------------------------------------------------------------------- //
-
-/// One concrete resource the provider can serve right now.
-#[derive(Debug, Clone)]
-pub struct ResourceEntry {
-    pub uri: String,
-    pub name: String,
-    pub description: String,
-    pub mime_type: String,
-}
-
-/// An RFC 6570 template for a family of resource URIs.
-#[derive(Debug, Clone)]
-pub struct ResourceTemplateEntry {
-    pub uri_template: String,
-    pub name: String,
-    pub title: Option<String>,
-    pub description: String,
-    pub mime_type: String,
-}
 
 /// Resource payload returned by a provider.
 pub enum ResourceBody {
@@ -212,11 +194,11 @@ impl ResourceNotifier {
 /// Provider-neutral dynamic resource surface.
 #[async_trait]
 pub trait ResourceProvider: Send + Sync {
-    fn resources(&self) -> Vec<ResourceEntry> {
+    fn resources(&self) -> Vec<Resource> {
         Vec::new()
     }
 
-    fn templates(&self) -> Vec<ResourceTemplateEntry> {
+    fn templates(&self) -> Vec<ResourceTemplate> {
         Vec::new()
     }
 

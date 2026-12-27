@@ -263,6 +263,57 @@ async fn cancel_settles_the_task_as_cancelled() {
 // ---- validation and ownership over real transports ----
 
 #[tokio::test]
+async fn generated_task_validates_aliases_before_admission_and_executes_once() {
+    use mcp_factory_core::{ExecutionKind, OperationDescriptor, ParamLocation};
+    use wiremock::matchers::{method, path, query_param};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    fn build() -> mcp_factory_core::ToolSpec {
+        let mut tool = common::rest_get_pet_tool();
+        let ExecutionKind::Rest(operation) = &mut tool.execution else {
+            unreachable!()
+        };
+        operation.path_template = "/pets".into();
+        operation.params[0].location = ParamLocation::QueryAlias("pet.id".into());
+        tool
+    }
+
+    let upstream = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/pets"))
+        .and(query_param("pet.id", "7"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"id": 7})))
+        .expect(1)
+        .mount(&upstream)
+        .await;
+    let server = McpProxyServer::builder(common::proxy_config(&upstream.uri()))
+        .operation_catalog(&[OperationDescriptor {
+            name: "get_pet",
+            build,
+        }])
+        .unwrap()
+        .task_tool("get_pet", TaskSpec::optional())
+        .build()
+        .unwrap();
+    let (client, _server) = serve(server).await;
+    for (value, valid) in [(json!("bad"), false), (json!(7), true)] {
+        let request = CallToolRequestParams::new("get_pet")
+            .with_arguments(serde_json::from_value(json!({"pet.id": value})).unwrap());
+        match client.call_tool_once(request).await.unwrap() {
+            CallToolResponse::Complete(result) if !valid => assert_eq!(result.is_error, Some(true)),
+            CallToolResponse::Task(created) if valid => {
+                assert_eq!(
+                    wait_terminal(&client, &created.task.task_id).await,
+                    TaskStatus::Completed
+                );
+            }
+            other => panic!("unexpected task admission result: {other:?}"),
+        }
+    }
+    client.cancel().await.unwrap();
+}
+
+#[tokio::test]
 async fn invalid_arguments_fail_before_a_task_is_created() {
     let (client, _server) = serve(server(TaskSpec::optional())).await;
 

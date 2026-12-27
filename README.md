@@ -169,7 +169,7 @@ argument. If you write your own entry point, call the corresponding method on
 | Hook | Returns | Builder method | Use it to |
 |------|---------|----------------|-----------|
 | `build_contextual_tools` | `Vec<ContextualToolSpec>` | `.contextual_tools(&tools)?` | Access per-call cancellation, the client peer, and form elicitation through `ToolContext`. |
-| `build_prompts` | `Vec<PromptSpec>` | `.prompts(&prompts)?` | Offer reusable messages through `prompts/list` and `prompts/get`. Declare inputs with `PromptArgumentSpec` and render messages with `PromptHandler`. |
+| `build_prompts` | `Vec<PromptSpec>` | `.prompts(&prompts)?` | Offer reusable messages through `prompts/list` and `prompts/get`. Pair an rmcp `Prompt` and its `PromptArgument` declarations with a `PromptHandler` using `PromptSpec::new(prompt, handler)`. |
 | `build_resource_provider` | `Arc<dyn ResourceProvider>` | `.resource_provider(provider)` | List dynamic resources and URI templates and read text or binary `ResourcePayload`s. |
 | `build_completion_provider` | `Arc<dyn CompletionProvider>` | `.completion_provider(provider)` | Suggest values as clients fill in prompt arguments or resource template variables. |
 
@@ -183,12 +183,12 @@ values and unexpected argument names.
 
 #### Complete argument values
 
-`completion/complete` passes your provider a `CompletionRequest` with the
-prompt name or resource template URI, the argument name, its partial `value`,
-and any already-resolved arguments in `context`. Return candidates in the
-order they should appear. The runtime removes empty strings and duplicates,
-keeps at most 100 values, and reports the pre-cap count in `total` and
-truncation in `hasMore`.
+`completion/complete` passes your provider the original rmcp `CompleteRequestParams`.
+Use `request.r#ref` for the prompt or resource template, `request.argument` for the
+name and partial value, and `request.context` for previously resolved arguments.
+Return candidates in display order. The runtime removes empty strings and
+duplicates, keeps at most 100 values, and reports the full count in `total`
+and truncation in `hasMore`.
 
 For a prompt registered as `summarize` with a `period` argument, add this hook
 alongside `build_prompts` in `src/extensions.rs`:
@@ -197,24 +197,21 @@ alongside `build_prompts` in `src/extensions.rs`:
 use std::sync::Arc;
 
 use mcp_factory_core::{
-    async_trait, CompletionProvider, CompletionReference, CompletionRequest, ProxyError,
+    async_trait, CompletionProvider, CompleteRequestParams, ProxyError,
 };
 
 struct PeriodCompletions;
 
 #[async_trait]
 impl CompletionProvider for PeriodCompletions {
-    async fn complete(&self, request: &CompletionRequest) -> Result<Vec<String>, ProxyError> {
-        let CompletionReference::Prompt { name } = &request.reference else {
-            return Ok(Vec::new());
-        };
-        if name != "summarize" || request.argument != "period" {
+    async fn complete(&self, request: &CompleteRequestParams) -> Result<Vec<String>, ProxyError> {
+        if request.r#ref.as_prompt_name() != Some("summarize") || request.argument.name != "period" {
             return Ok(Vec::new());
         }
 
         Ok(["daily", "weekly", "monthly"]
             .into_iter()
-            .filter(|period| period.starts_with(request.value.as_str()))
+            .filter(|period| period.starts_with(request.argument.value.as_str()))
             .map(str::to_owned)
             .collect())
     }
@@ -225,16 +222,17 @@ pub fn build_completion_provider() -> Arc<dyn CompletionProvider> {
 }
 ```
 
-Use `CompletionReference::ResourceTemplate { uri }` for a template such as
+Use `request.r#ref.as_resource_uri()` for a template such as
 `reports://summary/{period}`. The [handler tests](crates/mcp-factory-core/tests/mcp_handler.rs)
 show how to exercise both reference kinds with `McpProxyServer::complete_result`.
 
 #### Serve resources and notify subscribers
 
-Return concrete entries from `ResourceProvider::resources()` and URI patterns
-from `templates()`. Implement `read(uri)` for concrete URIs, including those
-expanded from templates. Return `Ok(None)` for an unknown URI. Static resources
-take precedence over provider entries at the same URI.
+Return rmcp `Resource` values from `ResourceProvider::resources()` and
+`ResourceTemplate` values from `templates()`. Both are re-exported by `mcp_factory_core`.
+Implement `read(uri)` for concrete URIs, including those expanded from templates.
+Return `Ok(None)` for an unknown URI. Static resources take precedence over
+provider entries at the same URI.
 
 To advertise subscriptions, return `true` from `supports_subscriptions` and
 implement both `subscribe` and `unsubscribe`. Both methods receive a
