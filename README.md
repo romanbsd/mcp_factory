@@ -601,3 +601,8 @@ and set `DREAMHOST_API_KEY` in `.env`.
 [Google Analytics MCP](google-analytics-mcp/README.md) exposes compact reporting,
 metadata, configuration and audit workflows backed by pinned official Data and
 Admin Discovery documents. Advanced profiles expose the generated API operations.
+
+## License
+
+MCP Factory is licensed under the [MIT License](LICENSE). This includes the
+provider servers and their bundled configuration files.
