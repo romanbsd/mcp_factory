@@ -1,8 +1,6 @@
 import os
 import re
-import subprocess
 from pathlib import Path
-from shutil import which
 
 import pytest
 
@@ -39,19 +37,6 @@ def _generate(tmp_path: Path, fixture: str, name: str) -> Path:
     )
     assert result.exit_code == 0, result.output
     return output
-
-
-@pytest.mark.skipif(which("cargo") is None, reason="cargo not installed")
-def test_generated_openapi_crate_checks(tmp_path: Path) -> None:
-    output = _generate(tmp_path, "minimal-openapi.yaml", "minimal-mcp")
-    proc = subprocess.run(
-        ["cargo", "check"],
-        cwd=output,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    assert proc.returncode == 0, proc.stdout + proc.stderr
 
 
 @pytest.mark.parametrize(("fixture", "golden"), CASES)

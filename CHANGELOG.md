@@ -27,6 +27,10 @@
   including 10 Android Publisher / App Store media-upload operations.
 
 ### Fixed
+- Generator: OpenAPI specs are validated before `$ref`s are expanded. Generating
+  the App Store Connect server is about four times faster.
+- `google-analytics-mcp`: `--auth-login` no longer starts the built-in OAuth
+  flow when a custom auth provider is active.
 - REST proxy (`mcp-factory-core`): POST/PUT/PATCH requests with no request
   body now send `Content-Length: 0` explicitly. `reqwest` sends no
   `Content-Length` at all for a request built without a `.body(...)` call,

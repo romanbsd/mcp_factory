@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -51,16 +52,9 @@ def _type_to_schema(gql_type: Any) -> dict[str, Any]:
         # Constrain to the enum's members so the client picks a valid value.
         return {"type": "string", "enum": list(gql_type.values.keys())}
     if isinstance(gql_type, GraphQLInputObjectType):
-        properties: dict[str, Any] = {}
-        required: list[str] = []
-        for name, field in gql_type.fields.items():
-            properties[name] = _type_to_schema(field.type)
-            if isinstance(field.type, GraphQLNonNull):
-                required.append(name)
-        schema: dict[str, Any] = {"type": "object", "properties": properties}
-        if required:
-            schema["required"] = required
-        return schema
+        return _object_schema(
+            gql_type.fields, lambda field: isinstance(field.type, GraphQLNonNull)
+        )
     return {"type": "string"}
 
 
@@ -68,15 +62,13 @@ def _is_required_argument(arg: GraphQLArgument) -> bool:
     return isinstance(arg.type, GraphQLNonNull) and arg.default is None
 
 
-def _field_input_schema(arguments: dict[str, GraphQLArgument]) -> dict[str, Any]:
-    properties: dict[str, Any] = {}
-    required: list[str] = []
-    for name, arg in arguments.items():
-        properties[name] = _type_to_schema(arg.type)
-        if _is_required_argument(arg):
-            required.append(name)
-    schema: dict[str, Any] = {"type": "object", "properties": properties}
-    if required:
+def _object_schema(members: dict[str, Any], is_required: Callable[[Any], bool]) -> dict[str, Any]:
+    """Object schema for GraphQL arguments or input fields."""
+    schema: dict[str, Any] = {
+        "type": "object",
+        "properties": {name: _type_to_schema(member.type) for name, member in members.items()},
+    }
+    if required := [name for name, member in members.items() if is_required(member)]:
         schema["required"] = required
     return schema
 
@@ -180,11 +172,10 @@ def _build_document(operation_type: str, field_name: str, args: dict[str, GraphQ
         selection = _selection_for_type(return_type) or "__typename"
         field_selection = f"{call} {{ {selection} }}"
 
-    operation = operation_type.lower()
     if arg_defs:
-        document = f"{operation}({', '.join(arg_defs)}) {{ {field_selection} }}"
+        document = f"{operation_type}({', '.join(arg_defs)}) {{ {field_selection} }}"
     else:
-        document = f"{operation} {{ {field_selection} }}"
+        document = f"{operation_type} {{ {field_selection} }}"
     return document, bindings
 
 
@@ -209,10 +200,9 @@ def parse_graphql(path: Path, *, read_only: bool = False) -> GenerationResult:
         root = schema.query_type if operation_type == "query" else schema.mutation_type
         if not root:
             continue
-        gql_operation = "query" if operation_type == "query" else "mutation"
         for field_name, field in root.fields.items():
             document, bindings = _build_document(
-                gql_operation, field_name, field.args, field.type
+                operation_type, field_name, field.args, field.type
             )
             tool_name = unique_name(sanitize_tool_name(field_name), seen_names)
             is_query = operation_type == "query"
@@ -223,7 +213,7 @@ def parse_graphql(path: Path, *, read_only: bool = False) -> GenerationResult:
                 ToolSpec(
                     name=tool_name,
                     description=description,
-                    input_schema=_field_input_schema(field.args),
+                    input_schema=_object_schema(field.args, _is_required_argument),
                     execution_kind="graphql",
                     graphql=GraphQLOperation(document=document, variable_bindings=bindings),
                     # structuredContent is the `data` object keyed by the field

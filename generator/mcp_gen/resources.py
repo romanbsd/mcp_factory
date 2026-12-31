@@ -13,6 +13,18 @@ def tool_index_json(tools: list[ToolSpec]) -> str:
     )
 
 
+def tool_index_resource(
+    tools: list[ToolSpec], *, uri: str = "meta://tools", name: str = "tools"
+) -> ResourceSpec:
+    return ResourceSpec(
+        uri=uri,
+        name=name,
+        description="Generated tool index",
+        mime_type="application/json",
+        content=tool_index_json(tools),
+    )
+
+
 def build_embedded_resources(
     tools: list[ToolSpec],
     *,
@@ -33,11 +45,5 @@ def build_embedded_resources(
             mime_type=schema_mime_type,
             content=schema_text,
         ),
-        ResourceSpec(
-            uri=tool_index_uri,
-            name=tool_index_name,
-            description="Generated tool index",
-            mime_type="application/json",
-            content=tool_index_json(tools),
-        ),
+        tool_index_resource(tools, uri=tool_index_uri, name=tool_index_name),
     ]

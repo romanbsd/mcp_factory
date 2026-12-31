@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Callable
 from pathlib import Path
 from typing import Annotated, Literal
 
@@ -11,7 +12,8 @@ from mcp_gen.composition import CompositionError, compose_generation_results
 from mcp_gen.graphql.parser import parse_graphql
 from mcp_gen.google_discovery.parser import parse_google_discovery
 from mcp_gen.grpc import GrpcSchemaError, parse_grpc
-from mcp_gen.openapi.parser import UnknownOperationError, parse_openapi
+from mcp_gen.models import GenerationResult, UnknownOperationError
+from mcp_gen.openapi.parser import parse_openapi
 from mcp_gen.tool_config import ToolConfigError, apply_tool_config, load_tool_config
 from mcp_gen.packaging import package_with_temp_crate
 from mcp_gen.paths import resolve_core_path
@@ -147,6 +149,36 @@ def _parse_schema(
     return result
 
 
+def _prepare_crate(
+    input: Path,
+    *,
+    base_url: str | None,
+    name: str,
+    transport: str,
+    core_path: str | None,
+    compact_jsonapi: bool,
+    **schema_options,
+) -> tuple[GenerationResult, str, Callable[[Path], None]]:
+    """Parse one schema; return it, its base URL and a function that writes the
+    crate into a given directory."""
+    _validate_transport(transport)
+    result = _parse_schema(input, **schema_options)
+    resolved_base_url = _resolve_base_url(base_url, result.base_url)
+
+    def render(crate_dir: Path) -> None:
+        render_crate(
+            result,
+            output_dir=crate_dir,
+            crate_name=name,
+            base_url=resolved_base_url,
+            core_path=resolve_core_path(core_path, relative_to=crate_dir),
+            transport=transport,
+            compact_jsonapi=compact_jsonapi,
+        )
+
+    return result, resolved_base_url, render
+
+
 # Options shared by generate, compose and package.
 Input = Annotated[Path, typer.Option("--input", "-i", exists=True, dir_okay=False, readable=True)]
 Kind = Annotated[str | None, typer.Option("--kind", help="openapi, google-discovery, graphql, or grpc")]
@@ -223,9 +255,13 @@ def generate(
     compact_jsonapi: CompactJsonapi = False,
 ) -> None:
     """Generate a Rust MCP proxy crate from an OpenAPI, Google Discovery, GraphQL, or gRPC schema."""
-    _validate_transport(transport)
-    result = _parse_schema(
+    result, _, render = _prepare_crate(
         input,
+        base_url=base_url,
+        name=name,
+        transport=transport,
+        core_path=core_path,
+        compact_jsonapi=compact_jsonapi,
         kind=kind,
         include_deprecated=include_deprecated,
         tags=tags,
@@ -235,16 +271,7 @@ def generate(
         tool_config=tool_config,
         proto_paths=proto_path,
     )
-
-    render_crate(
-        result,
-        output_dir=output,
-        crate_name=name,
-        base_url=_resolve_base_url(base_url, result.base_url),
-        core_path=resolve_core_path(core_path, relative_to=output),
-        transport=transport,
-        compact_jsonapi=compact_jsonapi,
-    )
+    render(output)
     typer.echo(f"Generated {len(result.tools)} tools into {output}")
 
 
@@ -345,9 +372,13 @@ def package(
     ] = False,
 ) -> None:
     """Generate, build, and package a portable MCP server binary."""
-    _validate_transport(transport)
-    result = _parse_schema(
+    result, resolved_base_url, render = _prepare_crate(
         input,
+        base_url=base_url,
+        name=name,
+        transport=transport,
+        core_path=core_path,
+        compact_jsonapi=compact_jsonapi,
         kind=kind,
         include_deprecated=include_deprecated,
         tags=tags,
@@ -357,19 +388,6 @@ def package(
         tool_config=tool_config,
         proto_paths=proto_path,
     )
-    resolved_base_url = _resolve_base_url(base_url, result.base_url)
-
-    def render(crate_dir: Path) -> None:
-        render_crate(
-            result,
-            output_dir=crate_dir,
-            crate_name=name,
-            base_url=resolved_base_url,
-            core_path=resolve_core_path(core_path, relative_to=crate_dir),
-            transport=transport,
-            compact_jsonapi=compact_jsonapi,
-        )
-
     dist_dir, archive_path, source_dir = package_with_temp_crate(
         render_fn=render,
         dist_dir=output,

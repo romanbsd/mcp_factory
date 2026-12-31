@@ -7,13 +7,13 @@ from typing import Any
 from mcp_gen.resources import build_embedded_resources
 from mcp_gen.models import (
     GenerationResult,
+    OperationFilter,
     ParamBinding,
     RestOperation,
     ToolSpec,
     READ_ONLY_METHODS,
     sanitize_tool_name,
     unique_name,
-    glob_match,
     verb_annotations,
 )
 
@@ -115,9 +115,8 @@ def _schema(
 def walk_google_discovery_methods(spec: dict[str, Any], prefix: tuple[str, ...] = ()):
     """Yield (resource_path, method_name, method) for every operation.
 
-    Accepts either a full Discovery document (whose ``methods`` hold top-level
-    operations and ``resources`` the nested tree) or a resource subtree wrapper
-    for recursion.
+    A Discovery document and each nested resource share the same shape:
+    ``methods`` plus child ``resources``.
     """
     methods = spec.get("methods", {})
     if isinstance(methods, dict):
@@ -125,18 +124,10 @@ def walk_google_discovery_methods(spec: dict[str, Any], prefix: tuple[str, ...] 
             if isinstance(method, dict):
                 yield prefix, method_name, method
     resources = spec.get("resources", {})
-    if not isinstance(resources, dict):
-        return
-    for resource_name, resource in resources.items():
-        if not isinstance(resource, dict):
-            continue
-        resource_path = (*prefix, resource_name)
-        for method_name, method in resource.get("methods", {}).items():
-            if isinstance(method, dict):
-                yield resource_path, method_name, method
-        nested = resource.get("resources", {})
-        if isinstance(nested, dict):
-            yield from walk_google_discovery_methods({"resources": nested}, resource_path)
+    if isinstance(resources, dict):
+        for name, resource in resources.items():
+            if isinstance(resource, dict):
+                yield from walk_google_discovery_methods(resource, (*prefix, name))
 
 
 def _base_url(spec: dict[str, Any]) -> str | None:
@@ -310,7 +301,7 @@ def parse_google_discovery(
         raise ValueError("Unknown read-only operation(s): " + ", ".join(sorted(read_only_operations - known_ids)))
     tools: list[ToolSpec] = []
     seen_names: set[str] = set()
-    matched: set[str] = set()
+    operation_filter = OperationFilter(operations)
 
     for resource_path, method_name, method in walk_google_discovery_methods(spec):
         if tags and not tags.intersection(resource_path):
@@ -323,11 +314,8 @@ def parse_google_discovery(
             continue
 
         source_id = method_id
-        if operations is not None:
-            hits = {pattern for pattern in operations if glob_match(source_id, pattern)}
-            if not hits:
-                continue
-            matched.update(hits)
+        if not operation_filter.selects(source_id):
+            continue
         api_name_value = spec.get("name")
         if isinstance(api_name_value, str) and api_name_value:
             api_prefix = f"{api_name_value}."
@@ -352,9 +340,7 @@ def parse_google_discovery(
 
         tools[-1].operation_id = source_id
 
-    if operations is not None and operations - matched:
-        from mcp_gen.openapi.parser import UnknownOperationError
-        raise UnknownOperationError("Unknown or filtered operation(s): " + ", ".join(sorted(operations - matched)))
+    operation_filter.check_all_matched()
 
     schema_text = path.read_text(encoding="utf-8")
     api_name = str(spec.get("name") or "api")

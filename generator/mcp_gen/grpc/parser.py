@@ -14,15 +14,13 @@ from pathlib import Path
 from mcp_gen.models import (
     GenerationResult,
     GrpcOperation,
-    ResourceSpec,
+    OperationFilter,
     ToolSpec,
-    glob_match,
     sanitize_tool_name,
     unique_name,
     verb_annotations,
 )
-from mcp_gen.openapi.parser import UnknownOperationError
-from mcp_gen.resources import tool_index_json
+from mcp_gen.resources import tool_index_resource
 
 # Field numbers in FileDescriptorProto and ServiceDescriptorProto, as used by
 # SourceCodeInfo paths.
@@ -65,7 +63,7 @@ def parse_grpc(
 
     selected = []
     hosts = set()
-    matched: set[str] = set()
+    operation_filter = OperationFilter(operations)
     for file in files.file:
         comments = _comments(file)
         for service_index, service in enumerate(file.service):
@@ -81,20 +79,14 @@ def parse_grpc(
                 if read_only and hints.get("read_only") is not True:
                     continue
                 operation_id = f"{service_name}.{method.name}"
-                if operations is not None:
-                    hits = {p for p in operations if glob_match(operation_id, p)}
-                    if not hits:
-                        continue
-                    matched |= hits
+                if not operation_filter.selects(operation_id):
+                    continue
                 comment = comments.get((service_index, method_index))
                 selected.append((service.name, service_name, method.name, comment, hints))
                 if host := service.options.Extensions[client_pb2.default_host]:
                     hosts.add(host)
 
-    if operations is not None and operations - matched:
-        raise UnknownOperationError(
-            "Unknown or filtered operation(s): " + ", ".join(sorted(operations - matched))
-        )
+    operation_filter.check_all_matched()
     if not selected:
         raise GrpcSchemaError(f"{path} has no unary RPC to generate a tool for")
 
@@ -121,15 +113,7 @@ def parse_grpc(
         file.ClearField("source_code_info")
     return GenerationResult(
         tools=tools,
-        resources=[
-            ResourceSpec(
-                uri="meta://tools",
-                name="tools",
-                description="Generated tool index",
-                mime_type="application/json",
-                content=tool_index_json(tools),
-            )
-        ],
+        resources=[tool_index_resource(tools)],
         schema_kind="grpc",
         base_url=f"https://{hosts.pop()}" if len(hosts) == 1 else None,
         descriptor_set=files.SerializeToString(deterministic=True),

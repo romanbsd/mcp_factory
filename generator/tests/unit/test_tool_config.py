@@ -6,8 +6,8 @@ import pytest
 from typer.testing import CliRunner
 
 from mcp_gen.cli import app
-from mcp_gen.models import GenerationResult, ToolSpec, glob_match
-from mcp_gen.openapi.parser import UnknownOperationError, derive_description, parse_openapi
+from mcp_gen.models import GenerationResult, ToolSpec, UnknownOperationError, glob_match
+from mcp_gen.openapi.parser import derive_description, parse_openapi
 from mcp_gen.tool_config import ToolConfigError, apply_tool_config, load_tool_config
 
 runner = CliRunner()

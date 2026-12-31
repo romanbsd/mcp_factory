@@ -7,7 +7,7 @@ from typer.testing import CliRunner
 from mcp_gen.cli import app, detect_kind
 from mcp_gen.composition import CompositionError, compose_generation_results
 from mcp_gen.grpc import GrpcSchemaError, parse_grpc
-from mcp_gen.openapi.parser import UnknownOperationError
+from mcp_gen.models import UnknownOperationError
 
 runner = CliRunner()
 

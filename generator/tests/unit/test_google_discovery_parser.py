@@ -139,7 +139,7 @@ def test_post_reads_require_explicit_server_policy(fixtures_dir):
 
 def test_discovery_selection_fails_closed(fixtures_dir):
     import pytest
-    from mcp_gen.openapi.parser import UnknownOperationError
+    from mcp_gen.models import UnknownOperationError
     path = fixtures_dir / 'minimal-google-discovery.json'
     spec = json.loads(path.read_text())
     operation = spec['resources']['items']['methods']['get']['id']

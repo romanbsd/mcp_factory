@@ -3,9 +3,9 @@ from pathlib import Path
 import pytest
 from prance import ValidationError
 
+from mcp_gen.models import UnknownOperationError
 from mcp_gen.openapi.parser import (
     OpenAPICompatibilityWarning,
-    UnknownOperationError,
     load_openapi,
     parse_openapi,
 )
@@ -324,6 +324,17 @@ def test_drops_empty_enum_before_validation(tmp_path: Path) -> None:
     props = result.tools[0].input_schema["properties"]
     assert props["fields"]["items"] == {"type": "string"}
     assert props["sort"]["enum"] == ["name", "-name"]
+
+
+def test_resolves_references_to_other_files(tmp_path: Path) -> None:
+    (tmp_path / "shared.yaml").write_text("Limit: {type: integer, maximum: 50}\n")
+    limit = {"$ref": "shared.yaml#/Limit"}
+    path = _write_spec(
+        tmp_path / "multi-file.yaml",
+        _list_op([{"name": "limit", "in": "query", "schema": limit}]),
+    )
+    props = parse_openapi(path).tools[0].input_schema["properties"]
+    assert props["limit"] == {"type": "integer", "maximum": 50}
 
 
 def test_cuts_recursive_schema_at_cycle(tmp_path: Path) -> None:

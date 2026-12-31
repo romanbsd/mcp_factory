@@ -38,6 +38,31 @@ def glob_match(name: str, pattern: str) -> bool:
     return re.fullmatch(regex, name) is not None
 
 
+class UnknownOperationError(ValueError):
+    """A requested operation is absent from the schema or filtered out."""
+
+
+class OperationFilter:
+    """Selects operations by exact ID or glob; every pattern must match one."""
+
+    def __init__(self, patterns: set[str] | None) -> None:
+        self._patterns = patterns
+        self._unmatched = set(patterns or ())
+
+    def selects(self, operation_id: str) -> bool:
+        if self._patterns is None:
+            return True
+        hits = {p for p in self._patterns if glob_match(operation_id, p)}
+        self._unmatched -= hits
+        return bool(hits)
+
+    def check_all_matched(self) -> None:
+        if self._unmatched:
+            raise UnknownOperationError(
+                f"operationId(s) not found or filtered out: {', '.join(sorted(self._unmatched))}"
+            )
+
+
 def unique_name(name: str, seen: set[str]) -> str:
     """Return a collision-free variant of ``name``, recording it in ``seen``."""
     candidate = name

@@ -6,12 +6,13 @@ from pathlib import Path
 from typing import Any
 
 import yaml
-from prance import ResolvingParser
+from prance import BaseParser, ResolvingParser
+from prance.util.resolver import RefResolver
 
 from mcp_gen.models import (
     READ_ONLY_METHODS,
     GenerationResult,
-    glob_match,
+    OperationFilter,
     ParamBinding,
     RestOperation,
     ToolSpec,
@@ -24,10 +25,6 @@ from mcp_gen.resources import build_embedded_resources
 
 class OpenAPICompatibilityWarning(UserWarning):
     """An invalid but unambiguous OpenAPI construct was repaired."""
-
-
-class UnknownOperationError(ValueError):
-    """A requested operationId is absent from the schema or filtered out."""
 
 
 def _coerce_description_placeholders(
@@ -82,7 +79,29 @@ class _CompatibleResolvingParser(ResolvingParser):
                     OpenAPICompatibilityWarning,
                     stacklevel=4,
                 )
-        super()._validate()
+        if _has_external_refs(self.specification):
+            # The validator cannot follow refs to other files; inline them first.
+            super()._validate()
+            return
+        # Expanding refs can multiply a large spec several times over, so
+        # validate the compact original.
+        BaseParser._validate(self)
+        resolver = RefResolver(
+            self.specification,
+            self.url,
+            recursion_limit_handler=self.options["recursion_limit_handler"],
+        )
+        resolver.resolve_references()
+        self.specification = resolver.specs
+
+
+def _has_external_refs(node: Any) -> bool:
+    if isinstance(node, dict):
+        ref = node.get("$ref")
+        if isinstance(ref, str) and not ref.startswith("#"):
+            return True
+        return any(map(_has_external_refs, node.values()))
+    return isinstance(node, list) and any(map(_has_external_refs, node))
 
 
 def load_openapi(path: Path) -> dict[str, Any]:
@@ -391,11 +410,8 @@ def _build_tool_spec(
         ),
         title=operation.get("summary"),
         output_schema=_response_schema(operation),
-        read_only=annotations["read_only"],
-        idempotent=annotations["idempotent"],
-        destructive=annotations["destructive"],
-        open_world=annotations["open_world"],
         operation_id=operation.get("operationId"),
+        **annotations,
     )
 
 
@@ -408,9 +424,7 @@ def parse_openapi(
     read_only: bool = False,
 ) -> GenerationResult:
     spec = load_openapi(path)
-    # Entries are exact operationIds or globs (e.g. "betaGroups_*");
-    # each must select at least one operation.
-    matched_patterns: set[str] = set()
+    operation_filter = OperationFilter(operations)
     tools: list[ToolSpec] = []
     seen_names: set[str] = set()
 
@@ -425,12 +439,8 @@ def parse_openapi(
                 continue
             if read_only and method.upper() not in READ_ONLY_METHODS:
                 continue
-            if operations is not None:
-                operation_id = operation.get("operationId") or ""
-                hits = {p for p in operations if glob_match(operation_id, p)}
-                if not hits:
-                    continue
-                matched_patterns |= hits
+            if not operation_filter.selects(operation.get("operationId") or ""):
+                continue
             tools.append(
                 _build_tool_spec(
                     method=method,
@@ -441,9 +451,7 @@ def parse_openapi(
                 )
             )
 
-    if operations is not None and operations - matched_patterns:
-        missing = ", ".join(sorted(operations - matched_patterns))
-        raise UnknownOperationError(f"operationId(s) not found or filtered out: {missing}")
+    operation_filter.check_all_matched()
 
     schema_text = path.read_text(encoding="utf-8")
     mime_type = (

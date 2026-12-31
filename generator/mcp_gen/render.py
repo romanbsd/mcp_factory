@@ -134,10 +134,13 @@ def render_crate(
         extension_path.write_text(f"{rendered.rstrip()}\n", encoding="utf-8")
     extension_source = extension_path.read_text(encoding="utf-8")
 
+    # Hook name -> its call expression, for the hooks extensions.rs declares.
+    hooks = {}
     for hook in _EXTENSION_HOOKS:
         declared = re.search(rf"pub\s+fn\s+{hook}\s*\((\s*[^)\s])?", extension_source)
-        context[f"has_{hook}"] = declared is not None
-        context[f"{hook}_takes_config"] = bool(declared and declared.group(1))
+        if declared:
+            hooks[hook] = f"extensions::{hook}({'&config' if declared.group(1) else ''})"
+    context["hooks"] = hooks
 
     templates = {
         "Cargo.toml.j2": output_dir / "Cargo.toml",

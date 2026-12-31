@@ -32,37 +32,37 @@ async fn main() -> anyhow::Result<()> {
     }
 {% endif %}
 
-{% if has_configure_config %}
+{% if hooks.configure_config %}
     extensions::configure_config(&mut config)?;
 {% endif %}
 
-    let custom_tools = extensions::build_custom_tools({% if build_custom_tools_takes_config %}&config{% endif %});
-{% if has_build_contextual_tools %}
-    let contextual_tools = extensions::build_contextual_tools({% if build_contextual_tools_takes_config %}&config{% endif %});
+    let custom_tools = {{ hooks.build_custom_tools or "extensions::build_custom_tools()" }};
+{% if hooks.build_contextual_tools %}
+    let contextual_tools = {{ hooks.build_contextual_tools }};
 {% endif %}
-    let {% if has_build_resources %}mut {% endif %}resources = resources::build_resources();
-{% if has_build_resources %}
+    let {% if hooks.build_resources %}mut {% endif %}resources = resources::build_resources();
+{% if hooks.build_resources %}
     resources.extend(extensions::build_resources());
 {% endif %}
-{% if has_build_auth_provider %}
+{% if hooks.build_auth_provider %}
     let auth = extensions::build_auth_provider(&config)?;
     // A custom provider only means "built-in auth is unused" when it returns
     // Some; when it declines, the configured core auth (oauth2) still applies.
 {% endif %}
-    if {% if has_build_auth_provider %}auth.is_none() && {% endif %}std::env::args().any(|a| a == "--auth-login") {
+    if {% if hooks.build_auth_provider %}auth.is_none() && {% endif %}std::env::args().any(|a| a == "--auth-login") {
         return run_oauth_login(&config).await.map_err(Into::into);
     }
-{% if has_build_prompts %}
-    let prompts = extensions::build_prompts({% if build_prompts_takes_config %}&config{% endif %});
+{% if hooks.build_prompts %}
+    let prompts = {{ hooks.build_prompts }};
 {% endif %}
-{% if has_build_resource_provider %}
-    let resource_provider = extensions::build_resource_provider({% if build_resource_provider_takes_config %}&config{% endif %});
+{% if hooks.build_resource_provider %}
+    let resource_provider = {{ hooks.build_resource_provider }};
 {% endif %}
-{% if has_build_completion_provider %}
-    let completion_provider = extensions::build_completion_provider({% if build_completion_provider_takes_config %}&config{% endif %});
+{% if hooks.build_completion_provider %}
+    let completion_provider = {{ hooks.build_completion_provider }};
 {% endif %}
-{% if has_build_task_tools %}
-    let task_tools = extensions::build_task_tools({% if build_task_tools_takes_config %}&config{% endif %});
+{% if hooks.build_task_tools %}
+    let task_tools = {{ hooks.build_task_tools }};
 {% endif %}
 {% if has_grpc %}
     let grpc = mcp_factory_grpc::GrpcAdapter::connect(
@@ -75,7 +75,7 @@ async fn main() -> anyhow::Result<()> {
 {% if has_grpc %}
         .grpc_executor(std::sync::Arc::new(grpc))
 {% endif %}
-{% if has_build_auth_provider %}
+{% if hooks.build_auth_provider %}
         .auth_provider(auth)
 {% endif %}
 {% if tool_profiles %}
@@ -83,29 +83,29 @@ async fn main() -> anyhow::Result<()> {
 {% endif %}
         .operation_catalog(tools::operation_catalog())?
         .custom_tools(&custom_tools)?
-{% if has_build_contextual_tools %}
+{% if hooks.build_contextual_tools %}
         .contextual_tools(&contextual_tools)?
 {% endif %}
-{% if has_build_prompts %}
+{% if hooks.build_prompts %}
         .prompts(&prompts)?
 {% endif %}
-{% if has_build_resource_provider %}
+{% if hooks.build_resource_provider %}
         .resource_provider(resource_provider)
 {% endif %}
-{% if has_build_completion_provider %}
+{% if hooks.build_completion_provider %}
         .completion_provider(completion_provider)
 {% endif %}
-{% if has_build_task_tools %}
+{% if hooks.build_task_tools %}
         .task_tools(task_tools)
 {% endif %}
         .resources(&resources)?
         .build()?;
 
     drop(custom_tools);
-{% if has_build_contextual_tools %}
+{% if hooks.build_contextual_tools %}
     drop(contextual_tools);
 {% endif %}
-{% if has_build_prompts %}
+{% if hooks.build_prompts %}
     drop(prompts);
 {% endif %}
     drop(resources);
