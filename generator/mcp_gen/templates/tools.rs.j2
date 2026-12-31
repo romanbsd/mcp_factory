@@ -1,6 +1,14 @@
+{% macro behavior(tool) %}
+                read_only: {% if tool.read_only is not none %}Some({{ tool.read_only | tojson }}){% else %}None{% endif %},
+                destructive: {% if tool.destructive is not none %}Some({{ tool.destructive | tojson }}){% else %}None{% endif %},
+                idempotent: {% if tool.idempotent is not none %}Some({{ tool.idempotent | tojson }}){% else %}None{% endif %},
+                open_world: {% if tool.open_world is not none %}Some({{ tool.open_world | tojson }}){% else %}None{% endif %},
+{% endmacro %}
 {% set has_graphql = tools | selectattr('execution_kind', 'equalto', 'graphql') | list %}
 {% set has_rest = tools | selectattr('execution_kind', 'equalto', 'rest') | list %}
+{% if has_graphql or has_rest %}
 use mcp_factory_core::ExecutionKind;
+{% endif %}
 {% if has_graphql %}
 use mcp_factory_core::GraphQLOperation;
 {% endif %}
@@ -14,6 +22,37 @@ use mcp_factory_core::RestOperation;
 {% endif %}
 use mcp_factory_core::ToolHints;
 use mcp_factory_core::ToolSpec;
+{% if has_grpc %}
+
+/// Protobuf descriptors of the upstream services, including imports.
+pub const DESCRIPTOR_SET: &[u8] = include_bytes!("../descriptors.pb");
+
+/// Input and output schemas are derived from the descriptors on first use.
+fn grpc_tool(
+    name: &str,
+    description: &str,
+    (service, method): (&str, &str),
+    output_schema: bool,
+    hints: ToolHints,
+) -> ToolSpec {
+    use mcp_factory_grpc::DescriptorPool;
+    static POOL: std::sync::LazyLock<DescriptorPool> = std::sync::LazyLock::new(|| {
+        DescriptorPool::decode(DESCRIPTOR_SET).expect("embedded descriptor set must be valid")
+    });
+    let tool = mcp_factory_grpc::method_tool(&POOL, service, method, output_schema)
+        .expect("embedded descriptor set must contain every generated method");
+    ToolSpec {
+        name: name.to_string(),
+        description: description.to_string(),
+        hints: ToolHints {
+            output_schema: tool.hints.output_schema,
+            ..hints
+        },
+        ..tool
+    }
+}
+
+{% endif %}
 #[allow(dead_code)]
 pub fn build_tools() -> Vec<ToolSpec> {
     operation_catalog().iter().map(|operation| (operation.build)()).collect()
@@ -29,6 +68,18 @@ pub fn operation_catalog() -> &'static [mcp_factory_core::OperationDescriptor] {
 }
 {% for tool in tools %}
 fn build_operation_{{ loop.index0 }}() -> ToolSpec {
+{% if tool.execution_kind == "grpc" %}
+        grpc_tool(
+            {{ tool.name | rust_string }},
+            {{ tool.description | rust_string }},
+            ({{ tool.grpc.service | rust_string }}, {{ tool.grpc.method | rust_string }}),
+            {{ tool.grpc.output_schema | tojson }},
+            ToolHints {
+                title: None,
+                output_schema: None,
+{{ behavior(tool) }}            },
+        )
+{% else %}
         ToolSpec {
             name: {{ tool.name | rust_string }}.to_string(),
             description: {{ tool.description | rust_string }}.to_string(),
@@ -74,12 +125,9 @@ fn build_operation_{{ loop.index0 }}() -> ToolSpec {
                     serde_json::from_str({{ tool.output_schema | json_schema | rust_json }})
                         .expect("generated output schema must be valid JSON"),
                 ){% else %}None{% endif %},
-                read_only: {% if tool.read_only is not none %}Some({{ tool.read_only | tojson }}){% else %}None{% endif %},
-                destructive: {% if tool.destructive is not none %}Some({{ tool.destructive | tojson }}){% else %}None{% endif %},
-                idempotent: {% if tool.idempotent is not none %}Some({{ tool.idempotent | tojson }}){% else %}None{% endif %},
-                open_world: {% if tool.open_world is not none %}Some({{ tool.open_world | tojson }}){% else %}None{% endif %},
-            },
+{{ behavior(tool) }}            },
         }
+{% endif %}
 }
 {% endfor %}
 {% if default_profiles is not none %}

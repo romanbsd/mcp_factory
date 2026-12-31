@@ -10,6 +10,7 @@ import yaml
 from mcp_gen.composition import CompositionError, compose_generation_results
 from mcp_gen.graphql.parser import parse_graphql
 from mcp_gen.google_discovery.parser import parse_google_discovery
+from mcp_gen.grpc import GrpcSchemaError, parse_grpc
 from mcp_gen.openapi.parser import UnknownOperationError, parse_openapi
 from mcp_gen.tool_config import ToolConfigError, apply_tool_config, load_tool_config
 from mcp_gen.packaging import package_with_temp_crate
@@ -37,14 +38,16 @@ def _resolve_base_url(explicit: str | None, detected: str | None) -> str:
     base_url = explicit or detected
     if not base_url:
         raise typer.BadParameter(
-            "--base-url is required (the schema declares no servers[].url to default to)"
+            "--base-url is required (the schema declares no server URL to default to)"
         )
     return base_url
 
 
-def detect_kind(path: Path) -> Literal["openapi", "graphql", "google_discovery"]:
+def detect_kind(path: Path) -> Literal["openapi", "graphql", "google_discovery", "grpc"]:
     if path.suffix in {".graphql", ".gql"}:
         return "graphql"
+    if path.suffix in {".proto", ".pb", ".binpb", ".protoset"}:
+        return "grpc"
     if path.suffix == ".json":
         text = path.read_text(encoding="utf-8")
         try:
@@ -75,7 +78,7 @@ def _csv(value: str | None) -> set[str] | None:
     return {item.strip() for item in value.split(",") if item.strip()} if value else None
 
 
-_CURATED_KINDS = {"openapi", "google_discovery"}
+_CURATED_KINDS = {"openapi", "google_discovery", "grpc"}
 
 
 def _parse_schema(
@@ -88,6 +91,7 @@ def _parse_schema(
     operations: str | None = None,
     output_schema: bool = True,
     tool_config: Path | None = None,
+    proto_paths: list[Path] | None = None,
 ):
     schema_kind = (kind or detect_kind(input)).replace("-", "_")
     tag_set = _csv(tags)
@@ -95,11 +99,11 @@ def _parse_schema(
     if operations is not None and not operation_set:
         raise typer.BadParameter("--operations needs at least one operationId")
     if operation_set and schema_kind not in _CURATED_KINDS:
-        raise typer.BadParameter("--operations is only supported for OpenAPI or Google Discovery schemas")
+        raise typer.BadParameter("--operations is only supported for OpenAPI, Google Discovery, or gRPC schemas")
     curation = None
     if tool_config is not None:
         if schema_kind not in _CURATED_KINDS:
-            raise typer.BadParameter("--tool-config is only supported for OpenAPI or Google Discovery schemas")
+            raise typer.BadParameter("--tool-config is only supported for OpenAPI, Google Discovery, or gRPC schemas")
         if operation_set:
             raise typer.BadParameter("use either --operations or --tool-config, not both")
         try:
@@ -121,23 +125,33 @@ def _parse_schema(
             result = parse_graphql(input, read_only=read_only)
         elif schema_kind == "google_discovery":
             result = parse_google_discovery(input, tags=tag_set, read_only=read_only, operations=operation_set)
+        elif schema_kind == "grpc":
+            result = parse_grpc(
+                input,
+                proto_paths=proto_paths,
+                include_deprecated=include_deprecated,
+                operations=operation_set,
+                read_only=read_only,
+            )
         else:
             raise typer.BadParameter(f"unsupported kind: {kind}")
         if curation is not None:
             apply_tool_config(result, curation)
-    except (UnknownOperationError, ToolConfigError) as error:
+    except (UnknownOperationError, ToolConfigError, GrpcSchemaError) as error:
         raise typer.BadParameter(str(error)) from error
     if not output_schema:
         for tool in result.tools:
             tool.output_schema = None
+            if tool.grpc:
+                tool.grpc.output_schema = False
     return result
 
 
 # Options shared by generate, compose and package.
 Input = Annotated[Path, typer.Option("--input", "-i", exists=True, dir_okay=False, readable=True)]
-Kind = Annotated[str | None, typer.Option("--kind", help="openapi, google-discovery, or graphql")]
+Kind = Annotated[str | None, typer.Option("--kind", help="openapi, google-discovery, graphql, or grpc")]
 BaseUrl = Annotated[
-    str | None, typer.Option("--base-url", help="Upstream base URL (default: OpenAPI servers[0].url)")
+    str | None, typer.Option("--base-url", help="Upstream base URL (default: OpenAPI servers[0].url or gRPC default_host)")
 ]
 Name = Annotated[str, typer.Option("--name")]
 Transport = Annotated[str, typer.Option("--transport", help="stdio, http, or both")]
@@ -154,7 +168,7 @@ Operations = Annotated[
     str | None,
     typer.Option(
         "--operations",
-        help="Comma-separated OpenAPI operationIds or Google Discovery method IDs (* and ? wildcards allowed)",
+        help="Comma-separated OpenAPI operationIds, Google Discovery method IDs, or gRPC package.Service.Method names (* and ? wildcards allowed)",
     ),
 ]
 ToolConfig = Annotated[
@@ -165,6 +179,15 @@ ToolConfig = Annotated[
         dir_okay=False,
         readable=True,
         help="TOML with tool profiles, description overrides and pagination cursor",
+    ),
+]
+ProtoPath = Annotated[
+    list[Path] | None,
+    typer.Option(
+        "--proto-path",
+        exists=True,
+        file_okay=False,
+        help="Directory that .proto imports are relative to; repeatable (default: the input's directory)",
     ),
 ]
 ReadOnly = Annotated[bool, typer.Option("--read-only", help="Only generate non-mutating tools")]
@@ -194,11 +217,12 @@ def generate(
     tags: Tags = None,
     operations: Operations = None,
     tool_config: ToolConfig = None,
+    proto_path: ProtoPath = None,
     read_only: ReadOnly = False,
     output_schema: OutputSchema = True,
     compact_jsonapi: CompactJsonapi = False,
 ) -> None:
-    """Generate a Rust MCP proxy crate from an OpenAPI, Google Discovery, or GraphQL schema."""
+    """Generate a Rust MCP proxy crate from an OpenAPI, Google Discovery, GraphQL, or gRPC schema."""
     _validate_transport(transport)
     result = _parse_schema(
         input,
@@ -209,6 +233,7 @@ def generate(
         operations=operations,
         output_schema=output_schema,
         tool_config=tool_config,
+        proto_paths=proto_path,
     )
 
     render_crate(
@@ -301,6 +326,7 @@ def package(
     tags: Tags = None,
     operations: Operations = None,
     tool_config: ToolConfig = None,
+    proto_path: ProtoPath = None,
     read_only: ReadOnly = False,
     output_schema: OutputSchema = True,
     compact_jsonapi: CompactJsonapi = False,
@@ -329,6 +355,7 @@ def package(
         operations=operations,
         output_schema=output_schema,
         tool_config=tool_config,
+        proto_paths=proto_path,
     )
     resolved_base_url = _resolve_base_url(base_url, result.base_url)
 

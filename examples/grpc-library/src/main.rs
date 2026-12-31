@@ -1,39 +1,45 @@
-//! Exposes every unary RPC of `google.example.library.v1.LibraryService` as an
-//! MCP tool, using only the compiled descriptor set.
+mod extensions;
+mod resources;
+mod tools;
 
-use std::sync::Arc;
-
-use mcp_factory_core::{McpProxyServer, ProxyConfig};
-use mcp_factory_grpc::{GrpcAdapter, GrpcAdapterConfig};
-
-const DESCRIPTORS: &[u8] = include_bytes!("../library.pb");
-const SERVICE: &str = "google.example.library.v1.LibraryService";
+use mcp_factory_core::{run_oauth_login, McpProxyServer, ProxyConfig};
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    let config = ProxyConfig::load_runtime(ProxyConfig {
-        base_url: "http://127.0.0.1:50051".into(),
-        server_name: "grpc-library-mcp".into(),
-        server_version: env!("CARGO_PKG_VERSION").into(),
+    let mut config = ProxyConfig::load_runtime(ProxyConfig {
+        base_url: "http://127.0.0.1:50051".to_string(),
+        server_name: "grpc-library-mcp".to_string(),
+        server_version: env!("CARGO_PKG_VERSION").to_string(),
+        transport: "stdio".parse().unwrap_or_default(),
         ..ProxyConfig::default()
     })?;
-
-    let adapter = GrpcAdapter::connect(
-        GrpcAdapterConfig::new(&config.base_url).with_descriptor_set(DESCRIPTORS),
-    )?;
-    let mut tools = adapter.method_tools(SERVICE, true)?;
-    for tool in &mut tools {
-        let is = |verbs: &[&str]| verbs.iter().any(|verb| tool.name.starts_with(verb));
-        tool.hints.read_only = Some(is(&["Get", "List"]));
-        // MergeShelves deletes the shelf it merges from.
-        tool.hints.destructive = Some(is(&["Delete", "Merge", "Update"]));
+    if config.base_url.is_empty() {
+        config.base_url = "http://127.0.0.1:50051".to_string();
+    }
+    if config.server_name.is_empty() {
+        config.server_name = "grpc-library-mcp".to_string();
     }
 
-    McpProxyServer::builder(config)
-        .grpc_executor(Arc::new(adapter))
-        .tools_owned(tools)?
-        .build()?
-        .run()
-        .await?;
+
+    let custom_tools = extensions::build_custom_tools(&config);
+    let resources = resources::build_resources();
+    if std::env::args().any(|a| a == "--auth-login") {
+        return run_oauth_login(&config).await.map_err(Into::into);
+    }
+    let grpc = mcp_factory_grpc::GrpcAdapter::connect(
+        mcp_factory_grpc::GrpcAdapterConfig::new(&config.base_url)
+            .with_descriptor_set(tools::DESCRIPTOR_SET)
+            .with_timeout(Some(config.timeout())),
+    )?;
+    let server = McpProxyServer::builder(config)
+        .grpc_executor(std::sync::Arc::new(grpc))
+        .operation_catalog(tools::operation_catalog())?
+        .custom_tools(&custom_tools)?
+        .resources(&resources)?
+        .build()?;
+
+    drop(custom_tools);
+    drop(resources);
+    server.run().await?;
     Ok(())
 }

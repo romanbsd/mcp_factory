@@ -1,0 +1,43 @@
+syntax = "proto3";
+
+package test.v1;
+
+import "google/api/annotations.proto";
+import "google/api/client.proto";
+import "google/protobuf/empty.proto";
+import "google/protobuf/wrappers.proto";
+
+message Item {
+  string name = 1;
+}
+
+service Items {
+  option (google.api.default_host) = "items.example.com";
+
+  // Gets an "item".
+  // Fails if it does not exist.
+  rpc Get(Item) returns (Item) {
+    option (google.api.http) = { get: "/v1/{name=items/*}" };
+  }
+  rpc Delete(Item) returns (google.protobuf.Empty) {
+    option (google.api.http) = { delete: "/v1/{name=items/*}" };
+  }
+  rpc Search(Item) returns (Item) {
+    option idempotency_level = NO_SIDE_EFFECTS;
+  }
+  rpc Put(Item) returns (Item) {
+    option idempotency_level = IDEMPOTENT;
+  }
+  rpc Ping(google.protobuf.Empty) returns (google.protobuf.Empty);
+  rpc Old(Item) returns (Item) {
+    option deprecated = true;
+  }
+  // Not callable as MCP tools.
+  rpc Watch(Item) returns (stream Item);
+  rpc Upload(stream Item) returns (Item);
+  rpc Lookup(google.protobuf.StringValue) returns (Item);
+}
+
+service Archive {
+  rpc Get(Item) returns (Item);
+}

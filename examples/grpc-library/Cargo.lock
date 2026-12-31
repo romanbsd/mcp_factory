@@ -826,7 +826,10 @@ dependencies = [
  "anyhow",
  "mcp-factory-core",
  "mcp-factory-grpc",
+ "serde_json",
  "tokio",
+ "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]

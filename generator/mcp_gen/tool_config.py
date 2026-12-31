@@ -201,6 +201,9 @@ def apply_tool_config(result: GenerationResult, config: ToolConfig) -> None:
     """Annotate parsed tools with profiles, description overrides and the
     cursor pagination parameter. The parser has already restricted the tools
     to ``config.operation_patterns``."""
+    if result.schema_kind == "grpc" and (config.cursor_param or config.strip_enums):
+        # gRPC input schemas are built at runtime, so there is nothing to edit.
+        raise ToolConfigError("cursor_param and strip_enums are not supported for gRPC schemas")
     by_name = {tool.name: tool for tool in result.tools}
 
     unknown = sorted(set(config.descriptions) - set(by_name))

@@ -80,13 +80,22 @@ class GraphQLOperation:
 
 
 @dataclass
+class GrpcOperation:
+    service: str
+    method: str
+    # Schemas are derived at runtime from the embedded descriptor set.
+    output_schema: bool = True
+
+
+@dataclass
 class ToolSpec:
     name: str
     description: str
     input_schema: dict[str, Any]
-    execution_kind: Literal["rest", "graphql"]
+    execution_kind: Literal["rest", "graphql", "grpc"]
     rest: RestOperation | None = None
     graphql: GraphQLOperation | None = None
+    grpc: GrpcOperation | None = None
     # MCP hints threaded to the client (all optional).
     title: str | None = None
     output_schema: dict[str, Any] | None = None
@@ -112,7 +121,7 @@ class ResourceSpec:
 class GenerationResult:
     tools: list[ToolSpec]
     resources: list[ResourceSpec]
-    schema_kind: Literal["openapi", "graphql", "google_discovery", "composed"]
+    schema_kind: Literal["openapi", "graphql", "google_discovery", "grpc", "composed"]
     # Upstream base URL detected from the schema (OpenAPI servers[0]), used as
     # the default when --base-url is omitted.
     base_url: str | None = None
@@ -120,3 +129,5 @@ class GenerationResult:
     # and the profiles enabled when config/env do not choose.
     tool_profiles: dict[str, list[str]] = field(default_factory=dict)
     default_profiles: list[str] | None = None
+    # Serialized FileDescriptorSet embedded in gRPC servers.
+    descriptor_set: bytes | None = None

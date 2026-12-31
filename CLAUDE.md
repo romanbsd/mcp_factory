@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## What this is
 
-Two-part system that turns an OpenAPI 3.x or GraphQL schema into a runnable MCP proxy server:
+Two-part system that turns an OpenAPI 3.x, GraphQL or gRPC schema into a runnable MCP proxy server:
 
 - **`mcp-gen`** (Python, `generator/`) — parses a schema and emits a *thin* Rust crate.
 - **`mcp-factory-core`** (Rust, `crates/mcp-factory-core/`) — the actual runtime. The generated crate just builds `ToolSpec`/`ResourceSpec` vectors and hands them to this library; all proxying logic lives here, not in generated code.
@@ -36,7 +36,7 @@ bash tests/e2e/run.sh
 
 `generator/mcp_gen/`:
 1. `cli.py` — Typer app with `generate` and `package` subcommands. `resolve_core_path` (in `paths.py`) auto-detects the `mcp-factory-core` crate from the install location; `--core-path` overrides.
-2. `openapi/parser.py` / `graphql/parser.py` — schema → `GenerationResult` (`models.py`: `ToolSpec`, `RestOperation`/`GraphQLOperation`, `ResourceSpec`). One tool per OpenAPI operation or GraphQL query/mutation field.
+2. `openapi/parser.py` / `graphql/parser.py` / `grpc/parser.py` — schema → `GenerationResult` (`models.py`: `ToolSpec`, `RestOperation`/`GraphQLOperation`, `ResourceSpec`). One tool per OpenAPI operation, GraphQL query/mutation field or unary RPC. gRPC JSON Schemas are not generated here: the crate embeds `descriptors.pb` and `mcp-factory-grpc` derives them at runtime.
 3. `render.py` — feeds `GenerationResult` into Jinja2 templates in `templates/` (`main.rs.j2`, `tools.rs.j2`, `resources.rs.j2`, `Cargo.toml.j2`, `config.toml.j2`).
 4. `packaging.py` — `package` command additionally runs `cargo build --release` and assembles a portable dir (binary + `config.toml` + `README.txt`), optionally cross-compiled via `--target` or the Docker path in `scripts/package-linux-amd64.sh`.
 
@@ -44,13 +44,13 @@ bash tests/e2e/run.sh
 
 ## The runtime (`mcp-factory-core/src/`)
 
-- `server.rs` — `McpProxyServer` implements rmcp's `ServerHandler`. `call_tool` looks the tool up in the `ToolRegistry`, then dispatches on `ExecutionKind` to either `RestProxyExecutor` or `GraphQLProxyExecutor`. Built via a builder from a `ProxyConfig`.
-- `tools/mod.rs` — `ToolSpec` carries an `ExecutionKind` enum (`Rest` | `GraphQL`); `ToolRegistry` rejects duplicate tool names.
+- `server.rs` — `McpProxyServer` implements rmcp's `ServerHandler`. `call_tool` looks the tool up in the `ToolRegistry`, then dispatches on `ExecutionKind` to `RestProxyExecutor`, `GraphQLProxyExecutor`, or the optional `GrpcExecutor` (implemented by `crates/mcp-factory-grpc`, which keeps tonic out of core). Built via a builder from a `ProxyConfig`.
+- `tools/mod.rs` — `ToolSpec` carries an `ExecutionKind` enum (`Rest` | `GraphQL` | `Grpc`); `ToolRegistry` rejects duplicate tool names.
 - `rest/mod.rs` — binds MCP args into path/query/header/body via `ParamBinding`/`ParamLocation`, calls upstream with `reqwest`.
 - `graphql/mod.rs` — sends a stored document + variable bindings.
 - `config.rs` — `ProxyConfig::load(toml)` then `.merge_env()`; **env vars override the toml file**. `MCP_FACTORY_*` and `MCP_TRANSPORT` are the knobs (see README table).
 - `transport/mod.rs` — stdio, streamable HTTP (axum), or both, selected by `TransportMode`.
-- `resources/mod.rs` — exposes `schema://openapi`|`schema://graphql` and a `meta://tools` index.
+- `resources/mod.rs` — exposes `schema://openapi`|`schema://graphql` and a `meta://tools` index (gRPC servers: index only).
 
 ### Auth (`auth/`)
 Static bearer/API-key (from env) *or* OAuth2 Authorization Code + PKCE. `AuthProvider` trait abstracts the two; OAuth tokens persist to `.mcp-factory/tokens.json` (mode `0600`) via `token_store.rs` and auto-refresh before upstream calls. Login is interactive: `mcp-factory-auth login` (standalone bin) or `<generated-server> --auth-login`.

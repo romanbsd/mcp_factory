@@ -1,12 +1,28 @@
 [workspace]
 
+[workspace.dependencies]
+mcp-factory-core = { path = "../../crates/mcp-factory-core" }
+mcp-factory-grpc = { path = "../../crates/mcp-factory-grpc" }
+tokio = { version = "1", features = ["full"] }
+serde_json = "1"
+anyhow = "1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
 [package]
 name = "grpc-library-mcp"
 version = "0.1.0"
 edition = "2021"
 
 [dependencies]
-mcp-factory-core = { path = "../../crates/mcp-factory-core" }
-mcp-factory-grpc = { path = "../../crates/mcp-factory-grpc" }
-tokio = { version = "1", features = ["full"] }
-anyhow = "1"
+mcp-factory-core.workspace = true
+mcp-factory-grpc.workspace = true
+tokio.workspace = true
+serde_json.workspace = true
+anyhow.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[[bin]]
+name = "grpc-library-mcp"
+path = "src/main.rs"

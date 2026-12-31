@@ -5,7 +5,7 @@ build-backend = "hatchling.build"
 [project]
 name = "mcp-gen"
 version = "0.1.0"
-description = "Generate MCP proxy servers from OpenAPI and GraphQL schemas"
+description = "Generate MCP proxy servers from OpenAPI, GraphQL, and gRPC schemas"
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
@@ -18,7 +18,12 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+grpc = [
+    "grpcio-tools>=1.80",
+    "googleapis-common-protos>=1.70",
+]
 dev = [
+    "mcp-gen[grpc]",
     "pytest>=9.2.0",
     "pytest-cov>=7.1.0",
 ]

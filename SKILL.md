@@ -1,15 +1,15 @@
 ---
 name: mcp-factory
 description: >-
-  Generate a runnable or portable MCP proxy from an OpenAPI 3.x or GraphQL
-  schema (one tool per operation). Use when wrapping a REST or GraphQL API as
+  Generate a runnable or portable MCP proxy from an OpenAPI 3.x, GraphQL or gRPC
+  schema (one tool per operation). Use when wrapping a REST, GraphQL or gRPC API as
   MCP tools for Claude, Cursor, or another MCP client.
 ---
 
 # MCP Factory
 
 Python `mcp-gen` emits a thin Rust crate; `mcp-factory-core` does the proxying.
-One MCP tool per OpenAPI operation or GraphQL query/mutation.
+One MCP tool per OpenAPI operation, GraphQL query/mutation or unary gRPC method.
 
 ## Setup
 
@@ -27,7 +27,8 @@ pip install -e ".[dev]"   # editable → auto-detects mcp-factory-core
 and assembles `binary` + `config.toml` + `README.txt` (add `--archive` for `.tar.gz`).
 
 Kind auto-detects (`.yaml`/`.yml`/OpenAPI JSON → openapi; `.graphql`/`.gql`/
-introspection JSON → graphql). Override with `--kind`. `--base-url` defaults to
+introspection JSON → graphql; `.proto`/`.pb`/`.binpb`/`.protoset` → grpc, included
+in the `dev` extra or `pip install -e ".[grpc]"`). Override with `--kind`. `--base-url` defaults to
 OpenAPI `servers[0].url` when present.
 
 ```bash
@@ -48,7 +49,8 @@ Same flags for `mcp-gen package --output ./dist/my-mcp`. Cross-compile with
 | `--tags a,b` | OpenAPI: only these tags |
 | `--include-deprecated` | Include deprecated ops |
 | `--read-only` | GET/HEAD/OPTIONS + GraphQL queries only |
-| `--operations id1,ids_*` | OpenAPI: only these operationIds (`*`/`?` globs; each must match) |
+| `--proto-path <dir>` | gRPC: directory `.proto` imports are relative to (repeatable) |
+| `--operations id1,ids_*` | OpenAPI operationIds or gRPC `pkg.Service.Method` names to keep (`*`/`?` globs; each must match) |
 | `--tool-config tools.toml` | OpenAPI: runtime profiles, description overrides, cursor param, enum stripping (see `generator/mcp_gen/tool_config.py`) |
 | `--no-output-schema` | Omit response schemas from `tools/list` (big specs) |
 | `--compact-jsonapi` | Default `compact_jsonapi = true` (JSON:API APIs) |
@@ -90,6 +92,6 @@ OAuth2 (Auth Code + PKCE): `<generated-server> --auth-login` (or
 
 ## More
 
-- Examples: `examples/petstore-openapi/`, `examples/graphql-example/`
+- Examples: `examples/petstore-openapi/`, `examples/graphql-example/`, `examples/grpc-library/`
 - Fixtures: `generator/tests/fixtures/`
 - Full reference: `README.md` · internals: `CLAUDE.md`

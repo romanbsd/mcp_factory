@@ -4,29 +4,25 @@ Serves Google's [Library API example](https://github.com/googleapis/googleapis/b
 (`google.example.library.v1.LibraryService`, Apache-2.0) as MCP tools: 11 unary
 RPCs with nested messages, pagination, `FieldMask` and `Empty`.
 
-There is no generated code. Tool names, input schemas and output schemas come
-from `library.pb`, a compiled `FileDescriptorSet`.
-
 ## Run
-
-The example connects on the first tool call, so it can start before the gRPC
-server:
 
 ```bash
 MCP_FACTORY_BASE_URL=http://127.0.0.1:50051 cargo run
 ```
 
-`tests/e2e/grpc_library.py` contains an in-memory server and drives this example
+The upstream connection opens on the first tool call. `tests/e2e/grpc_library.py`
+contains an in-memory upstream server and drives a generated copy of this crate
 over stdio.
 
-## Regenerate `library.pb`
+## Regenerate
 
-Run this here after changing the `.proto`:
+From `generator/`, with `pip install -e ".[grpc]"`:
 
 ```bash
-pip install grpcio-tools googleapis-common-protos
-python -m grpc_tools.protoc \
-  -I proto -I "$(python -c 'import sysconfig; print(sysconfig.get_path("purelib"))')" \
-  --include_imports --descriptor_set_out=library.pb \
-  google/example/library/v1/library.proto
+mcp-gen generate \
+  --input ../examples/grpc-library/proto/google/example/library/v1/library.proto \
+  --proto-path ../examples/grpc-library/proto \
+  --output ../examples/grpc-library \
+  --base-url http://127.0.0.1:50051 \
+  --name grpc-library-mcp
 ```

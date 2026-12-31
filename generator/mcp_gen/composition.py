@@ -46,6 +46,9 @@ def compose_generation_results(
     resource_uris: set[str] = set()
     runtime_base_urls: set[str] = set()
 
+    if any(result.schema_kind == "grpc" for result in results):
+        raise CompositionError("gRPC schemas cannot be composed; generate a separate server")
+
     for index, result in enumerate(results):
         for tool in result.tools:
             if tool.name in tool_names:

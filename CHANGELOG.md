@@ -8,6 +8,9 @@
   extension point, and the `mcp-factory-grpc` adapter crate for unary RPCs.
   **Breaking** for code that matches `ExecutionKind` exhaustively: add a
   `Grpc` arm.
+- Generator: `.proto` files and protobuf descriptor sets as input
+  (`--kind grpc`, `--proto-path`), one tool per unary RPC. Needs the new
+  `mcp-gen[grpc]` extra.
 - `AuthProvider::apply_outbound_metadata` supplies credentials to non-HTTP
   backends. Its default reuses the headers set by `apply_request_auth`.
 - SEP-2663 task lifecycle: `McpProxyServerBuilder::task_tool`/`task_tools`,

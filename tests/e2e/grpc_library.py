@@ -1,4 +1,4 @@
-"""End-to-end check of examples/grpc-library over MCP stdio.
+"""End-to-end check of a generated Library API gRPC server over MCP stdio.
 
 Usage: grpc_library.py <grpc-library-mcp binary>
 
@@ -31,7 +31,7 @@ class Library:
 
     def __init__(self):
         files = descriptor_pb2.FileDescriptorSet.FromString(
-            (ROOT / "examples/grpc-library/library.pb").read_bytes()
+            (ROOT / "examples/grpc-library/descriptors.pb").read_bytes()
         )
         pool = descriptor_pool.DescriptorPool()
         for file in files.file:
@@ -170,6 +170,8 @@ def scenario(mcp):
     update = tools["UpdateBook"]["inputSchema"]["properties"]
     assert update["updateMask"]["type"] == "string", update
     assert tools["DeleteBook"]["annotations"]["destructiveHint"] is True
+    assert tools["GetBook"]["annotations"]["readOnlyHint"] is True
+    assert tools["GetBook"]["description"].startswith("Gets a book.")
 
     for theme in ("Fiction", "History", "Science"):
         mcp.call("CreateShelf", shelf={"theme": theme})

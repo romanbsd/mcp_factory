@@ -119,6 +119,9 @@ def render_crate(
         "tool_profiles": result.tool_profiles,
         "default_profiles": result.default_profiles,
         "resources": result.resources,
+        "has_grpc": result.descriptor_set is not None,
+        # The adapter crate lives next to the core crate.
+        "grpc_path": (Path(core_path).parent / "mcp-factory-grpc").as_posix(),
     }
 
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -152,6 +155,9 @@ def render_crate(
         else:
             rendered = env.get_template(template_name).render(**context)
         target.write_text(f"{rendered.rstrip()}\n", encoding="utf-8")
+
+    if result.descriptor_set is not None:
+        (output_dir / "descriptors.pb").write_bytes(result.descriptor_set)
 
     manifest = {
         "crate_name": crate_name,

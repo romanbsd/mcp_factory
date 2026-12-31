@@ -2,6 +2,9 @@
 
 [workspace.dependencies]
 mcp-factory-core = { path = "{{ core_path }}" }
+{% if has_grpc %}
+mcp-factory-grpc = { path = "{{ grpc_path }}" }
+{% endif %}
 tokio = { version = "1", features = ["full"] }
 serde_json = "1"
 anyhow = "1"
@@ -15,6 +18,9 @@ edition = "2021"
 
 [dependencies]
 mcp-factory-core.workspace = true
+{% if has_grpc %}
+mcp-factory-grpc.workspace = true
+{% endif %}
 tokio.workspace = true
 serde_json.workspace = true
 anyhow.workspace = true

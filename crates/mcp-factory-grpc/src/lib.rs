@@ -26,10 +26,11 @@ use mcp_factory_core::{
     ExecutionKind, GrpcExecutor, GrpcOperation, ProxyError, ToolHints, ToolResult, ToolSpec,
 };
 use prost::Message;
+pub use prost_reflect::DescriptorPool;
 use prost_reflect::ReflectMessage as _;
 use prost_reflect::{
-    DescriptorPool, DynamicMessage, EnumDescriptor, FieldDescriptor, Kind, MessageDescriptor,
-    MethodDescriptor, ServiceDescriptor,
+    DynamicMessage, EnumDescriptor, FieldDescriptor, Kind, MessageDescriptor, MethodDescriptor,
+    ServiceDescriptor,
 };
 use serde_json::{json, Map, Value};
 use tonic::client::Grpc;
@@ -140,56 +141,26 @@ impl GrpcAdapter {
         include_output_schema: bool,
     ) -> Result<Vec<ToolSpec>, ProxyError> {
         let mut tools = Vec::new();
-        for method in self.find_service(service_name)?.methods() {
-            let input_schema = message_json_schema(&method.input());
-            if is_streaming(&method) || input_schema["type"] != "object" {
+        for method in find_service(self.pool()?, service_name)?.methods() {
+            if is_streaming(&method) {
                 continue;
             }
-            // MCP output schemas must describe an object as well.
-            let output_schema = include_output_schema
-                .then(|| message_json_schema(&method.output()))
-                .filter(|schema| schema["type"] == "object");
-            tools.push(ToolSpec {
-                name: method.name().to_string(),
-                description: format!(
-                    "gRPC {}.{} ({} -> {})",
-                    service_name,
-                    method.name(),
-                    method.input().full_name(),
-                    method.output().full_name()
-                ),
-                input_schema,
-                execution: ExecutionKind::Grpc(GrpcOperation::new(service_name, method.name())),
-                hints: ToolHints {
-                    output_schema,
-                    ..Default::default()
-                },
-            });
+            let tool = build_tool(&method, include_output_schema);
+            if tool.input_schema["type"] == "object" {
+                tools.push(tool);
+            }
         }
         Ok(tools)
     }
 
-    fn find_service(&self, name: &str) -> Result<ServiceDescriptor, ProxyError> {
-        let pool = self.pool.as_ref().ok_or_else(|| {
-            ProxyError::Config(format!(
-                "gRPC service {name:?} requires a descriptor set for typed calls"
-            ))
-        })?;
-        pool.get_service_by_name(name).ok_or_else(|| {
-            ProxyError::Config(format!("gRPC service {name:?} not found in descriptor set"))
-        })
+    fn pool(&self) -> Result<&DescriptorPool, ProxyError> {
+        self.pool
+            .as_ref()
+            .ok_or_else(|| ProxyError::Config("typed gRPC calls require a descriptor set".into()))
     }
 
     fn find_method(&self, operation: &GrpcOperation) -> Result<MethodDescriptor, ProxyError> {
-        self.find_service(&operation.service)?
-            .methods()
-            .find(|method| method.name() == operation.method)
-            .ok_or_else(|| {
-                ProxyError::Config(format!(
-                    "gRPC method {:?} not found on service {:?}",
-                    operation.method, operation.service
-                ))
-            })
+        find_method(self.pool()?, &operation.service, &operation.method)
     }
 
     /// Build a raw (descriptor-free) `ToolSpec` for one RPC. Arguments accept
@@ -364,6 +335,64 @@ impl GrpcExecutor for GrpcAdapter {
             self.execute_typed(operation, arguments, auth).await
         }
     }
+}
+
+/// Build the tool for one method, named after the RPC. Generated servers use
+/// this to derive schemas from their embedded descriptors.
+pub fn method_tool(
+    pool: &DescriptorPool,
+    service: &str,
+    method: &str,
+    include_output_schema: bool,
+) -> Result<ToolSpec, ProxyError> {
+    Ok(build_tool(
+        &find_method(pool, service, method)?,
+        include_output_schema,
+    ))
+}
+
+fn build_tool(method: &MethodDescriptor, include_output_schema: bool) -> ToolSpec {
+    let service = method.parent_service().full_name();
+    // MCP output schemas must describe an object.
+    let output_schema = include_output_schema
+        .then(|| message_json_schema(&method.output()))
+        .filter(|schema| schema["type"] == "object");
+    ToolSpec {
+        name: method.name().to_string(),
+        description: format!(
+            "gRPC {} ({} -> {})",
+            method.full_name(),
+            method.input().full_name(),
+            method.output().full_name()
+        ),
+        input_schema: message_json_schema(&method.input()),
+        execution: ExecutionKind::Grpc(GrpcOperation::new(service, method.name())),
+        hints: ToolHints {
+            output_schema,
+            ..Default::default()
+        },
+    }
+}
+
+fn find_service(pool: &DescriptorPool, name: &str) -> Result<ServiceDescriptor, ProxyError> {
+    pool.get_service_by_name(name).ok_or_else(|| {
+        ProxyError::Config(format!("gRPC service {name:?} not found in descriptor set"))
+    })
+}
+
+fn find_method(
+    pool: &DescriptorPool,
+    service: &str,
+    method: &str,
+) -> Result<MethodDescriptor, ProxyError> {
+    find_service(pool, service)?
+        .methods()
+        .find(|candidate| candidate.name() == method)
+        .ok_or_else(|| {
+            ProxyError::Config(format!(
+                "gRPC method {method:?} not found on service {service:?}"
+            ))
+        })
 }
 
 fn decode_pool(descriptor_set: Option<&[u8]>) -> Result<Option<DescriptorPool>, ProxyError> {

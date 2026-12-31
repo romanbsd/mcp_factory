@@ -1,6 +1,6 @@
 # MCP Factory
 
-Generate and run MCP proxy servers from OpenAPI 3.x or GraphQL schemas.
+Generate and run MCP proxy servers from OpenAPI 3.x, GraphQL, or gRPC schemas.
 
 ## Architecture
 
@@ -9,7 +9,7 @@ Generate and run MCP proxy servers from OpenAPI 3.x or GraphQL schemas.
 - **`mcp-gen`** (Python): parses schemas and emits thin generated Rust crates.
 
 ```text
-OpenAPI / GraphQL schema
+OpenAPI / GraphQL / gRPC schema
         │
         ▼
      mcp-gen (Python)
@@ -251,47 +251,47 @@ for a two-session example that unsubscribes one client independently.
 
 ### gRPC backends
 
-`mcp-factory-grpc` builds MCP tools for unary gRPC methods at startup from a
-compiled protobuf descriptor set. `mcp-gen` does not read `.proto` files, so
-this is a small handwritten server with no generated code.
-
-Compile the descriptor set, including imports:
+`mcp-gen` also reads `.proto` files and compiled descriptor sets (`.pb`,
+`.binpb`, `.protoset`), and creates one tool per unary RPC:
 
 ```bash
-protoc -I proto --include_imports --descriptor_set_out=library.pb library.proto
+pip install -e ".[grpc]"   # bundles protoc
+mcp-gen generate \
+  --input proto/google/example/library/v1/library.proto \
+  --proto-path proto \
+  --output ./library-mcp \
+  --base-url https://library.example.com
 ```
 
-Then register every callable method of a service:
-
-```rust
-let adapter = GrpcAdapter::connect(
-    GrpcAdapterConfig::new(&config.base_url).with_descriptor_set_file("library.pb")?,
-)?;
-let tools = adapter.method_tools("google.example.library.v1.LibraryService", true)?;
-McpProxyServer::builder(config)
-    .grpc_executor(Arc::new(adapter))
-    .tools_owned(tools)?
-    .build()?
-    .run()
-    .await?;
-```
+`--proto-path` is the directory that imports are relative to. Descriptor sets
+must be built with `protoc --include_imports`; add `--include_source_info` to
+keep comments as tool descriptions. `--base-url` defaults to the service's
+`google.api.default_host`. Select methods with
+`--operations "package.Service.*"`, or use `--tool-config` for profiles and
+descriptions.
 
 - **Schemas:** input and output schemas follow the protobuf JSON mapping,
-  including well-known types such as `Timestamp` and `FieldMask`. Set each
-  tool's `hints` to mark it read-only or destructive.
+  including well-known types such as `Timestamp` and `FieldMask`. The server
+  derives them at startup from the embedded descriptors, so they do not appear
+  in `tools.rs`.
+- **Hints:** read-only and destructive hints come from `google.api.http` or
+  `idempotency_level`, and stay unset when the schema has neither. `--read-only`
+  keeps only methods the schema marks as read-only.
 - **Auth:** bearer, API-key header, OAuth2 and provider adapters send their
   headers as gRPC metadata. Query-parameter API keys are rejected.
 - **Connection:** opened on the first call, so the server starts even if the
-  upstream is down. Calls time out after 30 seconds by default.
+  upstream is down. `timeout_secs` limits each call.
 - **No descriptors:** `GrpcAdapter::raw_tool_spec` exposes one method with
   base64-encoded protobuf payloads.
 
-Current limits: streaming methods are left out, responses are capped at 4 MiB,
-and a path in the endpoint URL is ignored. Use `https://` for remote hosts,
+Current limits: streaming methods are left out, gRPC schemas cannot be combined
+with others in `compose`, responses are capped at 4 MiB, and a path in the
+endpoint URL is ignored. Use `https://` for remote hosts,
 because `http://` sends credentials unencrypted.
 
-See [`examples/grpc-library`](examples/grpc-library) for a complete server and
-the [adapter README](crates/mcp-factory-grpc/README.md) for details.
+See [`examples/grpc-library`](examples/grpc-library) for a generated server. To
+use the adapter from handwritten code, see its
+[README](crates/mcp-factory-grpc/README.md).
 
 ### Build the Google Play MCP release binary
 

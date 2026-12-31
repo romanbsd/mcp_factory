@@ -64,7 +64,17 @@ async fn main() -> anyhow::Result<()> {
 {% if has_build_task_tools %}
     let task_tools = extensions::build_task_tools({% if build_task_tools_takes_config %}&config{% endif %});
 {% endif %}
+{% if has_grpc %}
+    let grpc = mcp_factory_grpc::GrpcAdapter::connect(
+        mcp_factory_grpc::GrpcAdapterConfig::new(&config.base_url)
+            .with_descriptor_set(tools::DESCRIPTOR_SET)
+            .with_timeout(Some(config.timeout())),
+    )?;
+{% endif %}
     let server = McpProxyServer::builder(config)
+{% if has_grpc %}
+        .grpc_executor(std::sync::Arc::new(grpc))
+{% endif %}
 {% if has_build_auth_provider %}
         .auth_provider(auth)
 {% endif %}

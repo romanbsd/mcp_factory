@@ -11,11 +11,14 @@ from typer.testing import CliRunner
 
 runner = CliRunner()
 FIXTURES = Path(__file__).resolve().parents[1] / "fixtures"
-CORE_PATH_RE = re.compile(r'mcp-factory-core = \{ path = "[^"]+" \}')
+CORE_PATH_RE = re.compile(r'(mcp-factory-(?:core|grpc)) = \{ path = "[^"]+" \}')
+CASES = [("minimal-openapi.yaml", "minimal-openapi"), ("minimal.proto", "minimal-grpc")]
 
 
 def _normalize_cargo_toml(text: str) -> str:
-    return CORE_PATH_RE.sub('mcp-factory-core = { path = "<CORE>" }', text)
+    return CORE_PATH_RE.sub(
+        lambda match: f'{match[1]} = {{ path = "<{match[1][12:].upper()}>" }}', text
+    )
 
 
 def _generate(tmp_path: Path, fixture: str, name: str) -> Path:
@@ -51,9 +54,10 @@ def test_generated_openapi_crate_checks(tmp_path: Path) -> None:
     assert proc.returncode == 0, proc.stdout + proc.stderr
 
 
-def test_golden_minimal_openapi(tmp_path: Path) -> None:
-    output = _generate(tmp_path, "minimal-openapi.yaml", "minimal-mcp")
-    golden_dir = Path(__file__).resolve().parents[1] / "golden" / "minimal-openapi"
+@pytest.mark.parametrize(("fixture", "golden"), CASES)
+def test_golden(tmp_path: Path, fixture: str, golden: str) -> None:
+    output = _generate(tmp_path, fixture, "minimal-mcp")
+    golden_dir = Path(__file__).resolve().parents[1] / "golden" / golden
     if os.environ.get("UPDATE_GOLDEN") == "1":
         golden_dir.mkdir(parents=True, exist_ok=True)
         for name in ("tools.rs", "resources.rs", "Cargo.toml"):

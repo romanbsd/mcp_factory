@@ -1,0 +1,6 @@
+{
+  "crate_name": "grpc-library-mcp",
+  "tool_count": 11,
+  "resource_count": 1,
+  "schema_kind": "grpc"
+}

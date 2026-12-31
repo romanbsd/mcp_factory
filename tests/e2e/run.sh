@@ -7,8 +7,9 @@ VENV="$GENERATOR/.venv"
 
 if [[ ! -x "$VENV/bin/mcp-gen" ]]; then
   python3 -m venv "$VENV"
-  "$VENV/bin/pip" install -e "$GENERATOR[dev]" -q
 fi
+# Always run: an existing venv may predate newer extras. Quick when satisfied.
+"$VENV/bin/pip" install -e "$GENERATOR[dev]" -q
 
 TMPDIR="$(mktemp -d)"
 trap 'rm -rf "$TMPDIR"' EXIT
@@ -63,10 +64,14 @@ PORTABLE_RESPONSE="$({
 })"
 grep -q 'portable-config-name' <<<"$PORTABLE_RESPONSE"
 
-# gRPC example against an independent (Python grpcio) upstream.
-"$VENV/bin/pip" install -q "grpcio>=1.80,<2" "protobuf>=6,<8"
-CARGO_TARGET_DIR="$SHARED_TARGET" cargo build -q --locked \
-  --manifest-path "$ROOT/examples/grpc-library/Cargo.toml"
+# Generated gRPC server against an independent (Python grpcio) upstream.
+"$VENV/bin/mcp-gen" generate \
+  --input "$ROOT/examples/grpc-library/proto/google/example/library/v1/library.proto" \
+  --proto-path "$ROOT/examples/grpc-library/proto" \
+  --output "$TMPDIR/grpc-server" \
+  --name grpc-library-mcp
+CARGO_TARGET_DIR="$SHARED_TARGET" cargo build -q \
+  --manifest-path "$TMPDIR/grpc-server/Cargo.toml"
 "$VENV/bin/python" "$ROOT/tests/e2e/grpc_library.py" \
   "$SHARED_TARGET/debug/grpc-library-mcp"
 
