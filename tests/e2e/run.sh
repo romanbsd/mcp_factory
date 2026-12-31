@@ -13,6 +13,9 @@ fi
 TMPDIR="$(mktemp -d)"
 trap 'rm -rf "$TMPDIR"' EXIT
 
+# Shared by the plain cargo steps so core and its dependencies compile once.
+SHARED_TARGET="$TMPDIR/target"
+
 "$VENV/bin/mcp-gen" generate \
   --input "$GENERATOR/tests/fixtures/minimal-openapi.yaml" \
   --output "$TMPDIR/openapi-server" \
@@ -27,11 +30,11 @@ trap 'rm -rf "$TMPDIR"' EXIT
 
 (
   cd "$TMPDIR/openapi-server"
-  cargo check -q
+  CARGO_TARGET_DIR="$SHARED_TARGET" cargo check -q
 )
 (
   cd "$TMPDIR/graphql-server"
-  cargo check -q
+  CARGO_TARGET_DIR="$SHARED_TARGET" cargo check -q
 )
 
 PKG_OUT="$TMPDIR/dist/petstore-mcp"
@@ -59,5 +62,12 @@ PORTABLE_RESPONSE="$({
     | "$PKG_OUT/e2e-openapi"
 })"
 grep -q 'portable-config-name' <<<"$PORTABLE_RESPONSE"
+
+# gRPC example against an independent (Python grpcio) upstream.
+"$VENV/bin/pip" install -q "grpcio>=1.80,<2" "protobuf>=6,<8"
+CARGO_TARGET_DIR="$SHARED_TARGET" cargo build -q --locked \
+  --manifest-path "$ROOT/examples/grpc-library/Cargo.toml"
+"$VENV/bin/python" "$ROOT/tests/e2e/grpc_library.py" \
+  "$SHARED_TARGET/debug/grpc-library-mcp"
 
 echo "cross-layer e2e: ok"

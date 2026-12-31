@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/mcp-factory-core",
     "crates/mcp-factory-provider-auth",
+    "crates/mcp-factory-grpc",
     "google-play-mcp",
     "app-store-connect-mcp",
     "google-analytics-mcp",
@@ -18,6 +19,16 @@ authors = ["MCP Factory Contributors"]
 [workspace.dependencies]
 mcp-factory-core = { path = "crates/mcp-factory-core" }
 mcp-factory-provider-auth = { path = "crates/mcp-factory-provider-auth", default-features = false }
+tonic = { version = "0.14", default-features = false, features = [
+    "channel",
+    "codegen",
+    "tls-ring",
+    "tls-webpki-roots",
+] }
+prost = "0.14"
+prost-reflect = { version = "0.16", features = ["serde"] }
+prost-types = "0.14"
+bytes = "1"
 rmcp = { version = "3.17", features = [
     "server",
     "schemars",

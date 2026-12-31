@@ -4,7 +4,8 @@ Generate and run MCP proxy servers from OpenAPI 3.x or GraphQL schemas.
 
 ## Architecture
 
-- **`mcp-factory-core`** (Rust): rmcp-based runtime that proxies tool calls to REST/GraphQL backends over stdio or Streamable HTTP.
+- **`mcp-factory-core`** (Rust): rmcp-based runtime that proxies tool calls to REST, GraphQL and gRPC backends over stdio or Streamable HTTP.
+- **`mcp-factory-grpc`** (Rust, optional): tonic-based adapter that adds unary gRPC backends. See [gRPC backends](#grpc-backends).
 - **`mcp-gen`** (Python): parses schemas and emits thin generated Rust crates.
 
 ```text
@@ -247,6 +248,50 @@ notifiers require a stateful session and its `Mcp-Session-Id` header.
 Stateless HTTP rejects subscribe and unsubscribe requests to a registered
 provider. See the [HTTP tests](crates/mcp-factory-core/tests/transport_http.rs)
 for a two-session example that unsubscribes one client independently.
+
+### gRPC backends
+
+`mcp-factory-grpc` builds MCP tools for unary gRPC methods at startup from a
+compiled protobuf descriptor set. `mcp-gen` does not read `.proto` files, so
+this is a small handwritten server with no generated code.
+
+Compile the descriptor set, including imports:
+
+```bash
+protoc -I proto --include_imports --descriptor_set_out=library.pb library.proto
+```
+
+Then register every callable method of a service:
+
+```rust
+let adapter = GrpcAdapter::connect(
+    GrpcAdapterConfig::new(&config.base_url).with_descriptor_set_file("library.pb")?,
+)?;
+let tools = adapter.method_tools("google.example.library.v1.LibraryService", true)?;
+McpProxyServer::builder(config)
+    .grpc_executor(Arc::new(adapter))
+    .tools_owned(tools)?
+    .build()?
+    .run()
+    .await?;
+```
+
+- **Schemas:** input and output schemas follow the protobuf JSON mapping,
+  including well-known types such as `Timestamp` and `FieldMask`. Set each
+  tool's `hints` to mark it read-only or destructive.
+- **Auth:** bearer, API-key header, OAuth2 and provider adapters send their
+  headers as gRPC metadata. Query-parameter API keys are rejected.
+- **Connection:** opened on the first call, so the server starts even if the
+  upstream is down. Calls time out after 30 seconds by default.
+- **No descriptors:** `GrpcAdapter::raw_tool_spec` exposes one method with
+  base64-encoded protobuf payloads.
+
+Current limits: streaming methods are left out, responses are capped at 4 MiB,
+and a path in the endpoint URL is ignored. Use `https://` for remote hosts,
+because `http://` sends credentials unencrypted.
+
+See [`examples/grpc-library`](examples/grpc-library) for a complete server and
+the [adapter README](crates/mcp-factory-grpc/README.md) for details.
 
 ### Build the Google Play MCP release binary
 
@@ -588,6 +633,7 @@ The runtime refreshes access tokens automatically before upstream calls when a r
 
 - [`examples/petstore-openapi`](examples/petstore-openapi) — OpenAPI proxy with path/query/body params
 - [`examples/graphql-example`](examples/graphql-example) — GraphQL query + mutation tools
+- [`examples/grpc-library`](examples/grpc-library) — unary gRPC tools built from a protobuf descriptor set
 
 ### DreamHost
 

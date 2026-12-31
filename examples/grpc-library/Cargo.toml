@@ -1,0 +1,12 @@
+[workspace]
+
+[package]
+name = "grpc-library-mcp"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+mcp-factory-core = { path = "../../crates/mcp-factory-core" }
+mcp-factory-grpc = { path = "../../crates/mcp-factory-grpc" }
+tokio = { version = "1", features = ["full"] }
+anyhow = "1"

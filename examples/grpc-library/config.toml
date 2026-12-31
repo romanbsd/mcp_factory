@@ -1,0 +1,9 @@
+# gRPC endpoint. Use https:// for anything that is not local.
+base_url = "http://127.0.0.1:50051"
+server_name = "grpc-library-mcp"
+transport = "stdio"
+
+# Bearer token, sent as gRPC `authorization` metadata. Setting
+# MCP_FACTORY_BEARER_TOKEN is enough; this section is optional.
+# [auth]
+# type = "bearer"

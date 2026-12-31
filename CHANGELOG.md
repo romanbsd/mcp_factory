@@ -4,6 +4,12 @@
 
 ### Added
 
+- gRPC execution: `ExecutionKind::Grpc`, `GrpcOperation`, the `GrpcExecutor`
+  extension point, and the `mcp-factory-grpc` adapter crate for unary RPCs.
+  **Breaking** for code that matches `ExecutionKind` exhaustively: add a
+  `Grpc` arm.
+- `AuthProvider::apply_outbound_metadata` supplies credentials to non-HTTP
+  backends. Its default reuses the headers set by `apply_request_auth`.
 - SEP-2663 task lifecycle: `McpProxyServerBuilder::task_tool`/`task_tools`,
   `TaskSpec`/`TaskMode`, `tasks/get`/`tasks/update`/`tasks/cancel`, and
   `ToolContext::task`/`report_status`. The tasks extension is advertised only

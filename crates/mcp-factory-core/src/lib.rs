@@ -6,6 +6,7 @@ pub mod config;
 pub mod custom;
 pub mod error;
 pub mod graphql;
+pub mod grpc;
 pub mod operations;
 pub mod prompts;
 pub mod resources;
@@ -27,6 +28,7 @@ pub use custom::{
 };
 pub use error::ProxyError;
 pub use graphql::{GraphQLOperation, GraphQLProxyExecutor};
+pub use grpc::{GrpcExecutor, GrpcOperation};
 pub use operations::OperationDescriptor;
 pub use prompts::{user_message, PromptHandler, PromptMessage, PromptSpec};
 pub use resources::{

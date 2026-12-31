@@ -1,4 +1,5 @@
-use std::sync::Arc;
+use std::collections::BTreeMap;
+use std::sync::{Arc, LazyLock};
 
 use async_trait::async_trait;
 use reqwest::RequestBuilder;
@@ -29,6 +30,39 @@ pub trait AuthProvider: Send + Sync {
 
     fn api_key_query(&self) -> Option<(String, String)> {
         None
+    }
+
+    /// Add transport-neutral outbound request metadata for non-HTTP backends
+    /// such as gRPC. Keys must be lower-case ASCII header/metadata names.
+    ///
+    /// The default runs `apply_request_auth` on a placeholder request that is
+    /// never sent and copies the headers it set, so header-based providers work
+    /// unchanged. Credentials carried in the URL cannot be expressed as
+    /// metadata and are an error. Override this when credentials depend on the
+    /// request itself, such as a signature over the URL or body.
+    async fn apply_outbound_metadata(
+        &self,
+        metadata: &mut BTreeMap<String, String>,
+    ) -> Result<(), ProxyError> {
+        static CLIENT: LazyLock<reqwest::Client> = LazyLock::new(reqwest::Client::new);
+        const PLACEHOLDER: &str = "http://metadata.invalid/";
+
+        let request = self
+            .apply_request_auth(CLIENT.post(PLACEHOLDER))
+            .await?
+            .build()?;
+        if self.api_key_query().is_some() || request.url().as_str() != PLACEHOLDER {
+            return Err(ProxyError::Config(
+                "query-parameter credentials cannot be sent as outbound metadata (gRPC); use bearer or header auth".into(),
+            ));
+        }
+        for (name, value) in request.headers() {
+            let value = value.to_str().map_err(|_| {
+                ProxyError::Config(format!("auth header {name} is not valid ASCII metadata"))
+            })?;
+            metadata.insert(name.as_str().to_owned(), value.to_owned());
+        }
+        Ok(())
     }
 }
 
@@ -129,4 +163,58 @@ pub fn oauth_provider_from_config(
     // Explicit login command drives the flow directly via perform_login, so the
     // lazy interactive gate is irrelevant here.
     Ok(Arc::new(OAuth2Provider::new(auth, http, true)?))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Implements only the required method, like the provider-auth adapters.
+    struct HeaderOnly;
+
+    #[async_trait]
+    impl AuthProvider for HeaderOnly {
+        async fn apply_request_auth(
+            &self,
+            request: RequestBuilder,
+        ) -> Result<RequestBuilder, ProxyError> {
+            Ok(request
+                .bearer_auth("token")
+                .header("X-Goog-User-Project", "billing"))
+        }
+    }
+
+    #[tokio::test]
+    async fn outbound_metadata_defaults_to_the_request_auth_headers() {
+        let mut metadata = BTreeMap::new();
+        HeaderOnly
+            .apply_outbound_metadata(&mut metadata)
+            .await
+            .unwrap();
+        assert_eq!(
+            metadata,
+            BTreeMap::from([
+                ("authorization".into(), "Bearer token".into()),
+                ("x-goog-user-project".into(), "billing".into()),
+            ])
+        );
+    }
+
+    #[tokio::test]
+    async fn outbound_metadata_rejects_query_credentials() {
+        let provider = StaticAuthProvider {
+            auth: AuthConfig::ApiKeyQuery {
+                param: "key".into(),
+                env_var: "UNUSED".into(),
+            },
+            secret: Some("secret".into()),
+        };
+        let error = provider
+            .apply_outbound_metadata(&mut BTreeMap::new())
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("query-parameter"), "{error}");
+        assert!(!error.contains("secret"), "{error}");
+    }
 }

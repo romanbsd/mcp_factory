@@ -61,6 +61,7 @@ fn rest_method(tool: &ToolSpec) -> &str {
     match &tool.execution {
         ExecutionKind::Rest(operation) => &operation.method,
         ExecutionKind::GraphQL(_) => "GRAPHQL",
+        ExecutionKind::Grpc(_) => "GRPC",
     }
 }
 

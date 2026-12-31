@@ -7,6 +7,7 @@ use serde_json::Value;
 
 use crate::error::ProxyError;
 use crate::graphql::GraphQLOperation;
+use crate::grpc::GrpcOperation;
 use crate::rest::RestOperation;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -14,6 +15,7 @@ use crate::rest::RestOperation;
 pub enum ExecutionKind {
     Rest(RestOperation),
     GraphQL(GraphQLOperation),
+    Grpc(GrpcOperation),
 }
 
 /// Body of a tool result: UTF-8 text (JSON/XML/plain) or an opaque binary blob

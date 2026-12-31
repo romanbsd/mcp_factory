@@ -25,6 +25,7 @@ use crate::custom::{
 };
 use crate::error::ProxyError;
 use crate::graphql::GraphQLProxyExecutor;
+use crate::grpc::GrpcExecutor;
 use crate::operations::{OperationDescriptor, OperationRegistry};
 use crate::prompts::{PromptRegistry, PromptSpec};
 use crate::resources::{
@@ -69,6 +70,7 @@ struct McpProxyServerInner {
     completion_provider: Option<Arc<dyn CompletionProvider>>,
     rest: RestProxyExecutor,
     graphql: GraphQLProxyExecutor,
+    grpc: Option<Arc<dyn GrpcExecutor>>,
     exposed_operations: HashSet<String>,
     tool_metadata: Vec<Tool>,
     /// Task-eligible tools, keyed by name; empty when nothing opted in.
@@ -80,6 +82,7 @@ struct McpProxyServerInner {
 
 pub struct McpProxyServerBuilder {
     auth: Option<Arc<dyn crate::auth::AuthProvider>>,
+    grpc: Option<Arc<dyn GrpcExecutor>>,
     config: ProxyConfig,
     tools: ToolRegistry,
     operations: OperationRegistry,
@@ -198,6 +201,14 @@ impl McpProxyServer {
                 self.inner
                     .graphql
                     .execute_with_auth(op, &args, self.effective_auth())
+                    .await
+            }
+            ExecutionKind::Grpc(op) => {
+                let executor = self.inner.grpc.as_ref().ok_or_else(|| {
+                    ProxyError::Config("gRPC operation requires a registered GrpcExecutor".into())
+                })?;
+                executor
+                    .execute_grpc(op, &args, self.effective_auth())
                     .await
             }
         }
@@ -643,6 +654,7 @@ impl McpProxyServerBuilder {
         Self {
             config,
             auth: None,
+            grpc: None,
             tools: ToolRegistry::new(),
             operations: OperationRegistry::default(),
             custom_tools: CustomToolRegistry::default(),
@@ -662,6 +674,14 @@ impl McpProxyServerBuilder {
     /// `None` retains the configured built-in authentication fallback; it does not disable auth.
     pub fn auth_provider(mut self, auth: Option<Arc<dyn crate::auth::AuthProvider>>) -> Self {
         self.auth = auth;
+        self
+    }
+
+    /// Supply the generic gRPC executor used by `ExecutionKind::Grpc` tools.
+    /// Servers without gRPC operations may omit it; calling a gRPC tool without
+    /// one fails closed with a configuration error.
+    pub fn grpc_executor(mut self, executor: Arc<dyn GrpcExecutor>) -> Self {
+        self.grpc = Some(executor);
         self
     }
 
@@ -943,6 +963,7 @@ impl McpProxyServerBuilder {
                 completion_provider: self.completion_provider,
                 rest,
                 graphql,
+                grpc: self.grpc,
             }),
         })
     }
