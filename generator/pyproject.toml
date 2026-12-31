@@ -20,7 +20,7 @@ dependencies = [
 [project.optional-dependencies]
 grpc = [
     "grpcio-tools>=1.80",
-    "googleapis-common-protos>=1.70",
+    "googleapis-common-protos>=1.76.0",
 ]
 dev = [
     "mcp-gen[grpc]",
