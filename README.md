@@ -284,10 +284,15 @@ descriptions.
 - **No descriptors:** `GrpcAdapter::raw_tool_spec` exposes one method with
   base64-encoded protobuf payloads.
 
-Current limits: streaming methods are left out, gRPC schemas cannot be combined
-with others in `compose`, responses are capped at 4 MiB, and a path in the
-endpoint URL is ignored. Use `https://` for remote hosts,
-because `http://` sends credentials unencrypted.
+A path in the endpoint URL, such as `https://gateway.example.com/grpc`, prefixes
+every method path. Responses are limited to 64 MiB, as for REST and GraphQL.
+
+Current limits: streaming methods are left out, and gRPC schemas cannot be
+combined with others in `compose`.
+
+Over `http://`, credentials are only sent to loopback hosts. If the network
+encrypts traffic itself, such as a service mesh, set
+`MCP_FACTORY_ALLOW_PLAINTEXT_AUTH=1` to allow other hosts.
 
 See [`examples/grpc-library`](examples/grpc-library) for a generated server. To
 use the adapter from handwritten code, see its

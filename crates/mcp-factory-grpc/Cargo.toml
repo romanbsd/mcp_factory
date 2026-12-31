@@ -21,3 +21,4 @@ prost-reflect.workspace = true
 h2 = "0.4"
 reqwest.workspace = true
 prost-types.workspace = true
+jsonschema.workspace = true

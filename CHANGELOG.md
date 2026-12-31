@@ -8,6 +8,9 @@
   extension point, and the `mcp-factory-grpc` adapter crate for unary RPCs.
   **Breaking** for code that matches `ExecutionKind` exhaustively: add a
   `Grpc` arm.
+- gRPC: credentials are refused over `http://` to non-loopback hosts unless
+  `MCP_FACTORY_ALLOW_PLAINTEXT_AUTH=1` (or
+  `GrpcAdapterConfig::with_allow_plaintext_credentials`) is set.
 - Generator: `.proto` files and protobuf descriptor sets as input
   (`--kind grpc`, `--proto-path`), one tool per unary RPC. Needs the new
   `mcp-gen[grpc]` extra.

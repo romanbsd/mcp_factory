@@ -68,7 +68,10 @@ async fn main() -> anyhow::Result<()> {
     let grpc = mcp_factory_grpc::GrpcAdapter::connect(
         mcp_factory_grpc::GrpcAdapterConfig::new(&config.base_url)
             .with_descriptor_set(tools::DESCRIPTOR_SET)
-            .with_timeout(Some(config.timeout())),
+            .with_timeout(Some(config.timeout()))
+            .with_allow_plaintext_credentials(
+                std::env::var("MCP_FACTORY_ALLOW_PLAINTEXT_AUTH").is_ok_and(|value| value == "1"),
+            ),
     )?;
 {% endif %}
     let server = McpProxyServer::builder(config)

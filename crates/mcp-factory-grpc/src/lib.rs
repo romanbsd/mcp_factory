@@ -15,6 +15,7 @@
 
 use std::collections::{BTreeMap, HashSet};
 use std::future::Future;
+use std::net::IpAddr;
 use std::path::Path;
 use std::time::Duration;
 
@@ -29,12 +30,12 @@ use prost::Message;
 pub use prost_reflect::DescriptorPool;
 use prost_reflect::ReflectMessage as _;
 use prost_reflect::{
-    DynamicMessage, EnumDescriptor, FieldDescriptor, Kind, MessageDescriptor, MethodDescriptor,
-    ServiceDescriptor,
+    DynamicMessage, FieldDescriptor, Kind, MessageDescriptor, MethodDescriptor, ServiceDescriptor,
 };
 use serde_json::{json, Map, Value};
 use tonic::client::Grpc;
 use tonic::codec::{Codec, DecodeBuf, Decoder, EncodeBuf, Encoder};
+use tonic::codegen::http::{uri::Scheme, Uri};
 use tonic::metadata::{MetadataKey, MetadataValue};
 use tonic::transport::{Channel, ClientTlsConfig, Endpoint};
 use tonic::Request;
@@ -42,11 +43,15 @@ use tonic::Request;
 /// Bounds dialing even when the per-call deadline is disabled.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// Same limit as the REST and GraphQL executors; tonic's own default is 4 MiB.
+const DEFAULT_MAX_RESPONSE_BYTES: usize = 64 * 1024 * 1024;
+
 /// Connection settings for [`GrpcAdapter`].
 #[derive(Debug, Clone)]
 pub struct GrpcAdapterConfig {
     /// gRPC endpoint URI, e.g. `https://kidsmanagement-pa.googleapis.com:443`
-    /// or `http://127.0.0.1:50051` for a local plaintext test server.
+    /// or `http://127.0.0.1:50051` for a local plaintext test server. A path
+    /// such as `/grpc` prefixes every method path.
     pub endpoint: String,
     /// Optional encoded `google.protobuf.FileDescriptorSet` for typed calls.
     pub descriptor_set: Option<Vec<u8>>,
@@ -54,6 +59,11 @@ pub struct GrpcAdapterConfig {
     pub timeout: Option<Duration>,
     /// Override the TLS server name when it differs from the URI host.
     pub tls_domain: Option<String>,
+    /// Send credentials over `http://` to hosts other than loopback. Only for
+    /// networks that encrypt traffic themselves, such as a service mesh.
+    pub allow_plaintext_credentials: bool,
+    /// Largest accepted response message, in bytes.
+    pub max_response_bytes: usize,
 }
 
 impl GrpcAdapterConfig {
@@ -63,6 +73,8 @@ impl GrpcAdapterConfig {
             descriptor_set: None,
             timeout: Some(Duration::from_secs(30)),
             tls_domain: None,
+            allow_plaintext_credentials: false,
+            max_response_bytes: DEFAULT_MAX_RESPONSE_BYTES,
         }
     }
 
@@ -91,6 +103,16 @@ impl GrpcAdapterConfig {
         self.tls_domain = Some(domain.into());
         self
     }
+
+    pub fn with_max_response_bytes(mut self, limit: usize) -> Self {
+        self.max_response_bytes = limit;
+        self
+    }
+
+    pub fn with_allow_plaintext_credentials(mut self, allow: bool) -> Self {
+        self.allow_plaintext_credentials = allow;
+        self
+    }
 }
 
 /// Generic tonic-backed gRPC executor.
@@ -99,6 +121,11 @@ pub struct GrpcAdapter {
     channel: Channel,
     pool: Option<DescriptorPool>,
     timeout: Option<Duration>,
+    /// False when credentials would cross the network unencrypted.
+    credentials_allowed: bool,
+    max_response_bytes: usize,
+    /// Path of the endpoint URI, which prefixes every method path.
+    origin: Uri,
 }
 
 impl GrpcAdapter {
@@ -106,14 +133,29 @@ impl GrpcAdapter {
     /// the first call and reopened as needed, so a server can start while its
     /// upstream is down. Must be called from within a Tokio runtime.
     ///
-    /// `https://` endpoints use rustls with webpki roots; `http://` is intended
-    /// for local/plaintext tests only.
+    /// `https://` endpoints use rustls with webpki roots. Over `http://`, calls
+    /// that carry credentials fail unless the host is loopback or
+    /// [`GrpcAdapterConfig::allow_plaintext_credentials`] is set.
     pub fn connect(config: GrpcAdapterConfig) -> Result<Self, ProxyError> {
         let pool = decode_pool(config.descriptor_set.as_deref())?;
         let mut endpoint = Endpoint::from_shared(config.endpoint.clone())
             .map_err(|error| ProxyError::Config(format!("invalid gRPC endpoint: {error}")))?
             .connect_timeout(CONNECT_TIMEOUT);
-        if config.endpoint.starts_with("https://") {
+        if endpoint.uri().query().is_some() {
+            return Err(ProxyError::Config(
+                "gRPC endpoint must not contain a query string".into(),
+            ));
+        }
+        let origin = match endpoint.uri().path().trim_end_matches('/') {
+            "" => Uri::default(),
+            prefix => prefix.parse().map_err(|error| {
+                ProxyError::Config(format!("invalid gRPC endpoint path: {error}"))
+            })?,
+        };
+        let tls = endpoint.uri().scheme() == Some(&Scheme::HTTPS);
+        let credentials_allowed =
+            tls || config.allow_plaintext_credentials || is_loopback(endpoint.uri());
+        if tls {
             let mut tls = ClientTlsConfig::new().with_webpki_roots();
             if let Some(domain) = config.tls_domain {
                 tls = tls.domain_name(domain);
@@ -126,6 +168,9 @@ impl GrpcAdapter {
             channel: endpoint.connect_lazy(),
             pool,
             timeout: config.timeout,
+            credentials_allowed,
+            max_response_bytes: config.max_response_bytes,
+            origin,
         })
     }
 
@@ -272,7 +317,8 @@ impl GrpcAdapter {
     }
 
     async fn ready_client(&self) -> Result<Grpc<Channel>, tonic::Status> {
-        let mut grpc = Grpc::new(self.channel.clone());
+        let mut grpc = Grpc::with_origin(self.channel.clone(), self.origin.clone())
+            .max_decoding_message_size(self.max_response_bytes);
         grpc.ready().await.map_err(|error| {
             tonic::Status::unavailable(format!("gRPC channel not ready: {error}"))
         })?;
@@ -308,6 +354,11 @@ impl GrpcAdapter {
         }
         let mut metadata = BTreeMap::new();
         auth.apply_outbound_metadata(&mut metadata).await?;
+        if !metadata.is_empty() && !self.credentials_allowed {
+            return Err(ProxyError::Config(
+                "refusing to send credentials over plaintext http:// to a remote gRPC host; use https:// or explicitly allow plaintext credentials".into(),
+            ));
+        }
         for (key, value) in metadata {
             let metadata_key = MetadataKey::from_bytes(key.as_bytes()).map_err(|error| {
                 ProxyError::Config(format!("invalid gRPC metadata key {key:?}: {error}"))
@@ -355,7 +406,7 @@ fn build_tool(method: &MethodDescriptor, include_output_schema: bool) -> ToolSpe
     let service = method.parent_service().full_name();
     // MCP output schemas must describe an object.
     let output_schema = include_output_schema
-        .then(|| message_json_schema(&method.output()))
+        .then(|| message_json_schema(&method.output(), Direction::Output))
         .filter(|schema| schema["type"] == "object");
     ToolSpec {
         name: method.name().to_string(),
@@ -365,7 +416,7 @@ fn build_tool(method: &MethodDescriptor, include_output_schema: bool) -> ToolSpe
             method.input().full_name(),
             method.output().full_name()
         ),
-        input_schema: message_json_schema(&method.input()),
+        input_schema: message_json_schema(&method.input(), Direction::Input),
         execution: ExecutionKind::Grpc(GrpcOperation::new(service, method.name())),
         hints: ToolHints {
             output_schema,
@@ -400,6 +451,15 @@ fn decode_pool(descriptor_set: Option<&[u8]>) -> Result<Option<DescriptorPool>, 
         .map(DescriptorPool::decode)
         .transpose()
         .map_err(|error| ProxyError::Config(format!("invalid gRPC descriptor set: {error}")))
+}
+
+fn is_loopback(uri: &Uri) -> bool {
+    let host = uri.host().unwrap_or_default();
+    host.eq_ignore_ascii_case("localhost")
+        || host
+            .trim_matches(['[', ']'])
+            .parse::<IpAddr>()
+            .is_ok_and(|address| address.is_loopback())
 }
 
 fn is_streaming(method: &MethodDescriptor) -> bool {
@@ -463,13 +523,30 @@ fn raw_input_schema() -> Value {
     })
 }
 
+/// Whether a schema describes tool arguments or results. Results can hold values
+/// that callers should not be offered: enum numbers the descriptors do not know,
+/// and the strings `NaN`, `Infinity` and `-Infinity` for floats.
+#[derive(Clone, Copy, PartialEq)]
+enum Direction {
+    Input,
+    Output,
+}
+
 /// Generate a JSON Schema for a protobuf message using canonical proto JSON
 /// field names. A message is written inline where it first appears; `$defs`
 /// holds only those that are referenced again (repeated or recursive).
-pub fn message_json_schema(descriptor: &MessageDescriptor) -> Value {
-    let mut defs = Map::new();
-    let mut referenced = HashSet::new();
-    let mut schema = schema_for_message(descriptor, &mut defs, &mut referenced);
+fn message_json_schema(descriptor: &MessageDescriptor, direction: Direction) -> Value {
+    let mut builder = SchemaBuilder {
+        direction,
+        defs: Map::new(),
+        referenced: HashSet::new(),
+    };
+    let mut schema = builder.message(descriptor);
+    let SchemaBuilder {
+        mut defs,
+        referenced,
+        ..
+    } = builder;
     defs.retain(|name, _| referenced.contains(name));
     if !defs.is_empty() {
         schema["$defs"] = Value::Object(defs);
@@ -477,33 +554,79 @@ pub fn message_json_schema(descriptor: &MessageDescriptor) -> Value {
     schema
 }
 
-fn schema_for_message(
-    descriptor: &MessageDescriptor,
-    defs: &mut Map<String, Value>,
-    referenced: &mut HashSet<String>,
-) -> Value {
-    if let Some(schema) = well_known_schema(descriptor.full_name()) {
-        return schema;
+struct SchemaBuilder {
+    direction: Direction,
+    defs: Map<String, Value>,
+    referenced: HashSet<String>,
+}
+
+impl SchemaBuilder {
+    fn message(&mut self, descriptor: &MessageDescriptor) -> Value {
+        if let Some(schema) = well_known_schema(descriptor.full_name()) {
+            return schema;
+        }
+        let key = descriptor.full_name().to_string();
+        if self.defs.contains_key(&key) {
+            let reference = json!({ "$ref": format!("#/$defs/{key}") });
+            self.referenced.insert(key);
+            return reference;
+        }
+        // Reserve the definition key first so recursive message references stop.
+        self.defs.insert(key.clone(), Value::Null);
+        let properties: Map<String, Value> = descriptor
+            .fields()
+            .map(|field| (field.json_name().to_string(), self.field(&field)))
+            .collect();
+        let schema = json!({ "type": "object", "properties": properties });
+        self.defs.insert(key, schema.clone());
+        schema
     }
-    let key = descriptor.full_name().to_string();
-    if defs.contains_key(&key) {
-        let reference = json!({ "$ref": format!("#/$defs/{key}") });
-        referenced.insert(key);
-        return reference;
+
+    fn field(&mut self, field: &FieldDescriptor) -> Value {
+        if let (true, Kind::Message(entry)) = (field.is_map(), field.kind()) {
+            let value = self.kind(&entry.map_entry_value_field().kind());
+            return json!({ "type": "object", "additionalProperties": value });
+        }
+        let base = self.kind(&field.kind());
+        if field.is_list() {
+            json!({ "type": "array", "items": base })
+        } else {
+            base
+        }
     }
-    // Reserve the definition key first so recursive message references stop.
-    defs.insert(key.clone(), Value::Null);
-    let mut properties = Map::new();
-    for field in descriptor.fields() {
-        let field_schema = schema_for_field(&field, defs, referenced);
-        properties.insert(field.json_name().to_string(), field_schema);
+
+    fn kind(&mut self, kind: &Kind) -> Value {
+        let output = self.direction == Direction::Output;
+        match kind {
+            Kind::Message(message) => self.message(message),
+            Kind::Enum(descriptor) if descriptor.full_name() == "google.protobuf.NullValue" => {
+                json!({ "type": "null" })
+            }
+            Kind::Enum(descriptor) => {
+                let names: Vec<_> = descriptor
+                    .values()
+                    .map(|value| value.name().to_string())
+                    .collect();
+                let known = json!({ "type": "string", "enum": names });
+                if output {
+                    json!({ "anyOf": [known, { "type": "integer" }] })
+                } else {
+                    known
+                }
+            }
+            Kind::Double | Kind::Float if output => json!({ "type": ["number", "string"] }),
+            Kind::Double | Kind::Float => json!({ "type": "number" }),
+            Kind::Int32 | Kind::Uint32 | Kind::Sint32 | Kind::Fixed32 | Kind::Sfixed32 => {
+                json!({ "type": "integer" })
+            }
+            Kind::Int64 | Kind::Uint64 | Kind::Sint64 | Kind::Fixed64 | Kind::Sfixed64 => {
+                json!({ "type": ["integer", "string"] })
+            }
+            Kind::Bool => json!({ "type": "boolean" }),
+            Kind::String => json!({ "type": "string" }),
+            Kind::Bytes => json!({ "type": "string", "contentEncoding": "base64" }),
+        }
     }
-    let schema = json!({
-        "type": "object",
-        "properties": properties,
-    });
-    defs.insert(key, schema.clone());
-    schema
 }
 
 /// Well-known types whose proto JSON form differs from their raw fields.
@@ -536,59 +659,6 @@ fn well_known_schema(full_name: &str) -> Option<Value> {
         "BytesValue" => json!({ "type": ["string", "null"], "contentEncoding": "base64" }),
         _ => return None,
     })
-}
-
-fn schema_for_field(
-    field: &FieldDescriptor,
-    defs: &mut Map<String, Value>,
-    referenced: &mut HashSet<String>,
-) -> Value {
-    if let (true, Kind::Message(entry)) = (field.is_map(), field.kind()) {
-        let value = schema_for_kind(&entry.map_entry_value_field().kind(), defs, referenced);
-        return json!({ "type": "object", "additionalProperties": value });
-    }
-    let base = schema_for_kind(&field.kind(), defs, referenced);
-    if field.is_list() {
-        json!({ "type": "array", "items": base })
-    } else {
-        base
-    }
-}
-
-fn schema_for_kind(
-    kind: &Kind,
-    defs: &mut Map<String, Value>,
-    referenced: &mut HashSet<String>,
-) -> Value {
-    match kind {
-        Kind::Message(message) => schema_for_message(message, defs, referenced),
-        Kind::Enum(enum_desc) => schema_for_enum(enum_desc),
-        kind => schema_for_scalar(kind),
-    }
-}
-
-fn schema_for_enum(descriptor: &EnumDescriptor) -> Value {
-    let values: Vec<Value> = descriptor
-        .values()
-        .map(|value| Value::String(value.name().to_string()))
-        .collect();
-    json!({ "type": "string", "enum": values })
-}
-
-fn schema_for_scalar(kind: &Kind) -> Value {
-    match kind {
-        Kind::Double | Kind::Float => json!({ "type": "number" }),
-        Kind::Int32 | Kind::Uint32 | Kind::Sint32 | Kind::Fixed32 | Kind::Sfixed32 => {
-            json!({ "type": "integer" })
-        }
-        Kind::Int64 | Kind::Uint64 | Kind::Sint64 | Kind::Fixed64 | Kind::Sfixed64 => {
-            json!({ "type": ["integer", "string"] })
-        }
-        Kind::Bool => json!({ "type": "boolean" }),
-        Kind::String => json!({ "type": "string" }),
-        Kind::Bytes => json!({ "type": "string", "contentEncoding": "base64" }),
-        _ => json!({}),
-    }
 }
 
 #[derive(Clone)]
@@ -687,6 +757,27 @@ mod tests {
     use prost_types::{DescriptorProto, FieldDescriptorProto, FileDescriptorProto};
 
     #[test]
+    fn only_loopback_hosts_count_as_local() {
+        for local in [
+            "localhost:1",
+            "LOCALHOST",
+            "127.0.0.1:1",
+            "127.9.9.9",
+            "[::1]:1",
+        ] {
+            assert!(is_loopback(&format!("http://{local}").parse().unwrap()));
+        }
+        for remote in [
+            "10.0.0.1",
+            "localhost.example.com",
+            "127.0.0.1.example.com",
+            "[::2]:1",
+        ] {
+            assert!(!is_loopback(&format!("http://{remote}").parse().unwrap()));
+        }
+    }
+
+    #[test]
     fn raw_tool_schema_exposes_payload() {
         let spec = GrpcAdapter::raw_tool_spec(
             "raw_echo",
@@ -736,7 +827,10 @@ mod tests {
             ..Default::default()
         })
         .unwrap();
-        let schema = message_json_schema(&pool.get_message_by_name("test.Tree").unwrap());
+        let schema = message_json_schema(
+            &pool.get_message_by_name("test.Tree").unwrap(),
+            Direction::Input,
+        );
         let reference = json!({ "$ref": "#/$defs/test.Node" });
         let node = json!({ "type": "object", "properties": { "next": reference } });
         assert_eq!(
@@ -750,5 +844,64 @@ mod tests {
                 "$defs": { "test.Node": node },
             })
         );
+    }
+
+    #[test]
+    fn output_schema_accepts_every_value_a_response_can_hold() {
+        use prost_types::{EnumDescriptorProto, EnumValueDescriptorProto};
+        let field = |name: &str, number, label: Label, kind: Type| FieldDescriptorProto {
+            name: Some(name.into()),
+            number: Some(number),
+            label: Some(label as i32),
+            r#type: Some(kind as i32),
+            type_name: (kind == Type::Enum).then(|| ".test.State".into()),
+            ..Default::default()
+        };
+        let mut pool = DescriptorPool::new();
+        pool.add_file_descriptor_proto(FileDescriptorProto {
+            name: Some("state.proto".into()),
+            package: Some("test".into()),
+            syntax: Some("proto3".into()),
+            enum_type: vec![EnumDescriptorProto {
+                name: Some("State".into()),
+                value: vec![EnumValueDescriptorProto {
+                    name: Some("UNKNOWN".into()),
+                    number: Some(0),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+            message_type: vec![DescriptorProto {
+                name: Some("Reply".into()),
+                field: vec![
+                    field("state", 1, Label::Optional, Type::Enum),
+                    field("ratio", 2, Label::Optional, Type::Double),
+                    field("samples", 3, Label::Repeated, Type::Float),
+                ],
+                ..Default::default()
+            }],
+            ..Default::default()
+        })
+        .unwrap();
+        let descriptor = pool.get_message_by_name("test.Reply").unwrap();
+        let mut reply = DynamicMessage::new(descriptor.clone());
+        reply.set_field_by_name("state", prost_reflect::Value::EnumNumber(7));
+        reply.set_field_by_name("ratio", prost_reflect::Value::F64(f64::NAN));
+        let samples = [1.5, f32::INFINITY].map(prost_reflect::Value::F32).to_vec();
+        reply.set_field_by_name("samples", prost_reflect::Value::List(samples));
+        let value = serde_json::to_value(&reply).unwrap();
+        assert_eq!(
+            value,
+            json!({ "state": 7, "ratio": "NaN", "samples": [1.5, "Infinity"] })
+        );
+
+        let accepts = |direction, value: &Value| {
+            jsonschema::is_valid(&message_json_schema(&descriptor, direction), value)
+        };
+        assert!(accepts(Direction::Output, &value));
+        assert!(accepts(Direction::Output, &json!({ "state": "UNKNOWN" })));
+        // Arguments stay limited to the documented names.
+        assert!(!accepts(Direction::Input, &json!({ "state": 7 })));
+        assert!(accepts(Direction::Input, &json!({ "state": "UNKNOWN" })));
     }
 }

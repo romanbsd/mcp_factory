@@ -7,7 +7,9 @@ use async_trait::async_trait;
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use bytes::Bytes;
 use mcp_factory_core::auth::AuthProvider;
-use mcp_factory_core::{GrpcOperation, McpProxyServer, ProxyConfig, ProxyError, ToolHints};
+use mcp_factory_core::{
+    GrpcExecutor, GrpcOperation, McpProxyServer, ProxyConfig, ProxyError, ToolHints,
+};
 use mcp_factory_grpc::{GrpcAdapter, GrpcAdapterConfig};
 use prost::Message;
 use prost_reflect::DescriptorPool;
@@ -30,6 +32,18 @@ impl AuthProvider for TestAuth {
         request: reqwest::RequestBuilder,
     ) -> Result<reqwest::RequestBuilder, ProxyError> {
         Ok(request.bearer_auth("test-token"))
+    }
+}
+
+struct NoAuth;
+
+#[async_trait]
+impl AuthProvider for NoAuth {
+    async fn apply_request_auth(
+        &self,
+        request: reqwest::RequestBuilder,
+    ) -> Result<reqwest::RequestBuilder, ProxyError> {
+        Ok(request)
     }
 }
 
@@ -162,7 +176,9 @@ async fn serve_on(address: &str) -> (String, SeenHeaders) {
         let (socket, _) = listener.accept().await.unwrap();
         let mut connection = h2::server::handshake(socket).await.unwrap();
         while let Some(Ok((request, mut respond))) = connection.accept().await {
-            recorded.lock().unwrap().push(request.headers().clone());
+            let mut headers = request.headers().clone();
+            headers.insert("test-path", request.uri().path().parse().unwrap());
+            recorded.lock().unwrap().push(headers);
             tokio::spawn(async move {
                 let method = request.uri().path().rsplit('/').next().unwrap().to_owned();
                 let mut body = request.into_body();
@@ -178,6 +194,8 @@ async fn serve_on(address: &str) -> (String, SeenHeaders) {
                 let frames = match method.as_str() {
                     "Echo" => vec![received.into()],
                     "Mutate" => vec![frame(&operation_bytes())],
+                    // Above tonic's default 4 MiB limit.
+                    "Large" => vec![frame(&vec![0; 5 << 20])],
                     "Stream" => vec![frame(b""), frame(b"")],
                     // Headers were sent; now never finish the body.
                     "Stall" => return std::future::pending().await,
@@ -325,4 +343,69 @@ async fn stalled_response_body_hits_the_deadline() {
         let error = call(&server, tool, json!({})).await.unwrap_err();
         assert!(error.contains("deadline"), "{tool}: {error}");
     }
+}
+
+#[tokio::test]
+async fn credentials_are_not_sent_in_plaintext_to_remote_hosts() {
+    let operation = GrpcOperation::raw(SERVICE, "Echo");
+    let no_auth = NoAuth;
+    // TEST-NET-1 is never routable, so calls that get past the check time out.
+    let connect = |allow| {
+        let config = GrpcAdapterConfig::new("http://192.0.2.1:50051")
+            .with_timeout(Some(Duration::from_millis(100)))
+            .with_allow_plaintext_credentials(allow);
+        GrpcAdapter::connect(config).unwrap()
+    };
+    let cases: [(bool, &dyn AuthProvider, bool); 3] = [
+        (false, &TestAuth, true),
+        (false, &no_auth, false),
+        (true, &TestAuth, false),
+    ];
+    for (allow, auth, refused) in cases {
+        let error = connect(allow)
+            .execute_grpc(&operation, &json!({}), auth)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert_eq!(error.contains("refusing to send"), refused, "{error}");
+    }
+}
+
+async fn call_raw(config: GrpcAdapterConfig, method: &str) -> Result<Value, String> {
+    let config = config.with_timeout(Some(Duration::from_secs(10)));
+    GrpcAdapter::connect(config)
+        .unwrap()
+        .execute_grpc(&GrpcOperation::raw(SERVICE, method), &json!({}), &TestAuth)
+        .await
+        .map(|result| result.structured.unwrap())
+        .map_err(|error| error.to_string())
+}
+
+#[tokio::test]
+async fn response_limit_is_configurable_and_above_tonic_default() {
+    let (url, _) = serve().await;
+    let result = call_raw(GrpcAdapterConfig::new(url), "Large")
+        .await
+        .unwrap();
+    assert_eq!(result["payload_size"], 5 << 20);
+
+    let (url, _) = serve().await;
+    let config = GrpcAdapterConfig::new(url).with_max_response_bytes(1024);
+    let error = call_raw(config, "Large").await.unwrap_err();
+    assert!(error.contains("too large"), "{error}");
+}
+
+#[tokio::test]
+async fn endpoint_path_prefixes_every_method() {
+    for (suffix, expected) in [
+        ("", "/test.TestService/Echo"),
+        ("/", "/test.TestService/Echo"),
+        ("/api/grpc/", "/api/grpc/test.TestService/Echo"),
+    ] {
+        let (url, seen) = serve().await;
+        let config = GrpcAdapterConfig::new(format!("{url}{suffix}"));
+        call_raw(config, "Echo").await.unwrap();
+        assert_eq!(seen.lock().unwrap()[0]["test-path"], expected);
+    }
+    assert!(GrpcAdapter::connect(GrpcAdapterConfig::new("http://localhost?a=b")).is_err());
 }
