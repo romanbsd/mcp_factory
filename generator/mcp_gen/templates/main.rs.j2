@@ -65,6 +65,9 @@ async fn main() -> anyhow::Result<()> {
     let task_tools = {{ hooks.build_task_tools }};
 {% endif %}
 {% if has_grpc %}
+{% if hooks.build_grpc_adapter %}
+    let grpc = {{ hooks.build_grpc_adapter }}?;
+{% else %}
     let grpc = mcp_factory_grpc::GrpcAdapter::connect(
         mcp_factory_grpc::GrpcAdapterConfig::new(&config.base_url)
             .with_descriptor_set(tools::DESCRIPTOR_SET)
@@ -74,9 +77,14 @@ async fn main() -> anyhow::Result<()> {
             ),
     )?;
 {% endif %}
+{% endif %}
     let server = McpProxyServer::builder(config)
 {% if has_grpc %}
+{% if hooks.build_grpc_adapter %}
+        .grpc_executor(grpc)
+{% else %}
         .grpc_executor(std::sync::Arc::new(grpc))
+{% endif %}
 {% endif %}
 {% if hooks.build_auth_provider %}
         .auth_provider(auth)

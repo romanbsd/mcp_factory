@@ -329,3 +329,34 @@ def test_servers_without_task_tools_do_not_reference_them(tmp_path: Path) -> Non
 
     assert "build_task_tools" not in main
     assert "task_tools" not in main
+
+
+def test_grpc_adapter_hook_supplies_the_shared_executor(tmp_path: Path) -> None:
+    output = tmp_path / "server"
+    output.joinpath("src").mkdir(parents=True)
+    (output / "src" / "extensions.rs").write_text(
+        "pub fn build_grpc_adapter(config: &mcp_factory_core::ProxyConfig)\n"
+        "    -> Result<std::sync::Arc<mcp_factory_grpc::GrpcAdapter>,"
+        " mcp_factory_core::ProxyError> { unimplemented!() }\n",
+        encoding="utf-8",
+    )
+    render_crate(
+        GenerationResult(
+            tools=[],
+            resources=[],
+            schema_kind="grpc",
+            base_url=None,
+            descriptor_set=b"descriptor",
+        ),
+        output_dir=output,
+        crate_name="demo-mcp",
+        base_url="https://example.test",
+        core_path="../core",
+        transport="stdio",
+    )
+
+    main = (output / "src" / "main.rs").read_text(encoding="utf-8")
+    assert "    let grpc = extensions::build_grpc_adapter(&config)?;\n" in main
+    assert ".grpc_executor(grpc)" in main
+    assert "GrpcAdapter::connect" not in main
+    assert "Arc::new(grpc)" not in main

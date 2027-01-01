@@ -16,6 +16,7 @@ _EXTENSION_HOOKS = (
     "build_custom_tools",
     "build_resources",
     "build_auth_provider",
+    "build_grpc_adapter",
     "configure_config",
     "build_prompts",
     "build_contextual_tools",
