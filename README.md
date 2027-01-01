@@ -137,6 +137,14 @@ Generated mains register `tools::operation_catalog()`, so handwritten tools
 can call available generated operations through `OperationInvoker` even when
 tool profiles hide those operations from the client.
 
+For handwritten tools that are ordinary `ToolSpec`s rather than custom handlers,
+declare `pub fn build_extra_tools(config: &ProxyConfig) -> Vec<ToolSpec>`.
+Generated mains pass those specs to `tools_owned`, so they share the normal
+executor, auth, validation, profile filtering, and `tools/list` metadata with
+generated tools. Hooks declared in `extensions.rs` are wired conditionally;
+omitting `build_custom_tools` or `build_extra_tools` simply omits its
+registration.
+
 Keep larger extensions in their own module tree and make `extensions.rs` a
 small stable entry point. The Google Play server demonstrates this layout:
 

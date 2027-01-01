@@ -38,7 +38,7 @@ def test_render_preserves_handwritten_extensions(tmp_path: Path) -> None:
     assert extension.read_text(encoding="utf-8") == handwritten
     main = (output / "src" / "main.rs").read_text(encoding="utf-8")
     assert "mod extensions;" in main
-    assert ".custom_tools(&custom_tools)?" in main
+    assert "custom_tools" not in main
 
 
 def _render_empty(output: Path) -> str:
@@ -59,6 +59,7 @@ def test_new_extensions_scaffold_receives_config(tmp_path: Path) -> None:
     extensions = (tmp_path / "server" / "src" / "extensions.rs").read_text()
     assert "pub fn build_custom_tools(_config: &ProxyConfig)" in extensions
     assert "extensions::build_custom_tools(&config);" in main
+    assert "extra_tools" not in main
 
 
 @pytest.mark.parametrize(
@@ -89,6 +90,24 @@ def test_main_matches_existing_extensions_signature(
 
     assert f"    let custom_tools = extensions::{call}\n" in main
     assert extension.read_text(encoding="utf-8").startswith(signature)
+
+
+def test_extra_tools_hook_registers_tool_specs(tmp_path: Path) -> None:
+    output = tmp_path / "server"
+    output.joinpath("src").mkdir(parents=True)
+    extension = output / "src" / "extensions.rs"
+    extension.write_text(
+        "pub fn build_extra_tools(config: &mcp_factory_core::ProxyConfig)"
+        " -> Vec<mcp_factory_core::ToolSpec> { Vec::new() }\n",
+        encoding="utf-8",
+    )
+
+    main = _render_empty(output)
+
+    assert "    let extra_tools = extensions::build_extra_tools(&config);\n" in main
+    assert ".operation_catalog(tools::operation_catalog())?\n" in main
+    assert ".tools_owned(extra_tools)?\n" in main
+    assert "custom_tools" not in main
 
 
 def test_render_preserves_workspace_member_manifest(tmp_path: Path) -> None:

@@ -14,6 +14,7 @@ from mcp_gen.models import GenerationResult
 # `&config` or nothing (older scaffolds); main.rs calls it the way it is written.
 _EXTENSION_HOOKS = (
     "build_custom_tools",
+    "build_extra_tools",
     "build_resources",
     "build_auth_provider",
     "build_grpc_adapter",

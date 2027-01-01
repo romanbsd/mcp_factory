@@ -36,7 +36,12 @@ async fn main() -> anyhow::Result<()> {
     extensions::configure_config(&mut config)?;
 {% endif %}
 
-    let custom_tools = {{ hooks.build_custom_tools or "extensions::build_custom_tools()" }};
+{% if hooks.build_custom_tools %}
+    let custom_tools = {{ hooks.build_custom_tools }};
+{% endif %}
+{% if hooks.build_extra_tools %}
+    let extra_tools = {{ hooks.build_extra_tools }};
+{% endif %}
 {% if hooks.build_contextual_tools %}
     let contextual_tools = {{ hooks.build_contextual_tools }};
 {% endif %}
@@ -93,7 +98,12 @@ async fn main() -> anyhow::Result<()> {
         .tool_profiles(&tools::build_tool_profiles())?
 {% endif %}
         .operation_catalog(tools::operation_catalog())?
+{% if hooks.build_extra_tools %}
+        .tools_owned(extra_tools)?
+{% endif %}
+{% if hooks.build_custom_tools %}
         .custom_tools(&custom_tools)?
+{% endif %}
 {% if hooks.build_contextual_tools %}
         .contextual_tools(&contextual_tools)?
 {% endif %}
@@ -112,7 +122,9 @@ async fn main() -> anyhow::Result<()> {
         .resources(&resources)?
         .build()?;
 
+{% if hooks.build_custom_tools %}
     drop(custom_tools);
+{% endif %}
 {% if hooks.build_contextual_tools %}
     drop(contextual_tools);
 {% endif %}
