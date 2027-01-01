@@ -19,7 +19,7 @@ dependencies = [
 
 [project.optional-dependencies]
 grpc = [
-    "grpcio-tools>=1.80",
+    "grpcio-tools>=1.86.1",
     "googleapis-common-protos>=1.76.0",
 ]
 dev = [
