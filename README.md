@@ -141,9 +141,8 @@ For handwritten tools that are ordinary `ToolSpec`s rather than custom handlers,
 declare `pub fn build_extra_tools(config: &ProxyConfig) -> Vec<ToolSpec>`.
 Generated mains pass those specs to `tools_owned`, so they share the normal
 executor, auth, validation, profile filtering, and `tools/list` metadata with
-generated tools. Hooks declared in `extensions.rs` are wired conditionally;
-omitting `build_custom_tools` or `build_extra_tools` simply omits its
-registration.
+generated tools. Each hook is wired only when `extensions.rs` declares it, so
+either one can be omitted. Rerun `mcp-gen` after adding or removing a hook.
 
 Keep larger extensions in their own module tree and make `extensions.rs` a
 small stable entry point. The Google Play server demonstrates this layout:
@@ -301,6 +300,19 @@ combined with others in `compose`.
 Over `http://`, credentials are only sent to loopback hosts. If the network
 encrypts traffic itself, such as a service mesh, set
 `MCP_FACTORY_ALLOW_PLAINTEXT_AUTH=1` to allow other hosts.
+
+To configure the adapter yourself (TLS domain, response limit, a connection
+shared with handwritten tools), declare this hook in `src/extensions.rs`:
+
+```rust
+pub fn build_grpc_adapter(config: &ProxyConfig) -> Result<Arc<GrpcAdapter>, ProxyError>
+```
+
+It replaces the generated `GrpcAdapter::connect` call, so pass
+`crate::tools::DESCRIPTOR_SET` and `config.timeout()` yourself.
+`MCP_FACTORY_ALLOW_PLAINTEXT_AUTH` has no effect unless the hook reads it.
+The hook also works with OpenAPI and GraphQL schemas, for gRPC `ToolSpec`s
+returned by `build_extra_tools`.
 
 See [`examples/grpc-library`](examples/grpc-library) for a generated server. To
 use the adapter from handwritten code, see its

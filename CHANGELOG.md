@@ -22,6 +22,9 @@
   when a tool opts in.
 - Generator: `extensions::build_task_tools()` hook emits `.task_tools(...)` in
   the generated builder chain.
+- Generator: `extensions::build_extra_tools()` registers handwritten `ToolSpec`s,
+  and `extensions::build_grpc_adapter()` replaces the generated gRPC adapter.
+  `build_custom_tools` is now optional in an existing `extensions.rs`.
 - Media-upload support: Google Discovery `mediaUpload.protocols.simple`
   methods now generate a tool that streams a file from a configured
   `MCP_FACTORY_MEDIA_ROOT`, with path-traversal, size, and content-type

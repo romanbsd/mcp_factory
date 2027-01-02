@@ -38,6 +38,32 @@ SHARED_TARGET="$TMPDIR/target"
   CARGO_TARGET_DIR="$SHARED_TARGET" cargo check -q
 )
 
+# Optional hooks must type-check without build_custom_tools, and the gRPC adapter
+# hook must pull in its crate even for a non-gRPC schema.
+cat >"$TMPDIR/graphql-server/src/extensions.rs" <<'EOF'
+use std::sync::Arc;
+
+use mcp_factory_core::{ProxyConfig, ProxyError, ToolSpec};
+use mcp_factory_grpc::{GrpcAdapter, GrpcAdapterConfig};
+
+pub fn build_extra_tools(_config: &ProxyConfig) -> Vec<ToolSpec> {
+    Vec::new()
+}
+
+pub fn build_grpc_adapter(config: &ProxyConfig) -> Result<Arc<GrpcAdapter>, ProxyError> {
+    GrpcAdapter::connect(GrpcAdapterConfig::new(&config.base_url)).map(Arc::new)
+}
+EOF
+"$VENV/bin/mcp-gen" generate \
+  --input "$GENERATOR/tests/fixtures/minimal.graphql" \
+  --output "$TMPDIR/graphql-server" \
+  --base-url "http://127.0.0.1:1/graphql" \
+  --name e2e-graphql
+(
+  cd "$TMPDIR/graphql-server"
+  CARGO_TARGET_DIR="$SHARED_TARGET" cargo check -q
+)
+
 PKG_OUT="$TMPDIR/dist/petstore-mcp"
 "$VENV/bin/mcp-gen" package \
   --input "$GENERATOR/tests/fixtures/minimal-openapi.yaml" \

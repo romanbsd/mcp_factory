@@ -69,7 +69,7 @@ async fn main() -> anyhow::Result<()> {
 {% if hooks.build_task_tools %}
     let task_tools = {{ hooks.build_task_tools }};
 {% endif %}
-{% if has_grpc %}
+{% if uses_grpc_adapter %}
 {% if hooks.build_grpc_adapter %}
     let grpc = {{ hooks.build_grpc_adapter }}?;
 {% else %}
@@ -84,7 +84,7 @@ async fn main() -> anyhow::Result<()> {
 {% endif %}
 {% endif %}
     let server = McpProxyServer::builder(config)
-{% if has_grpc %}
+{% if uses_grpc_adapter %}
 {% if hooks.build_grpc_adapter %}
         .grpc_executor(grpc)
 {% else %}

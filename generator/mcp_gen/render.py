@@ -142,7 +142,17 @@ def render_crate(
         declared = re.search(rf"pub\s+fn\s+{hook}\s*\((\s*[^)\s])?", extension_source)
         if declared:
             hooks[hook] = f"extensions::{hook}({'&config' if declared.group(1) else ''})"
+    # A hook the signature regex cannot see (`pub use`, `pub(crate) fn`) must not
+    # silently drop the server's custom tools: call it the pre-detection way.
+    if "build_custom_tools" not in hooks and re.search(
+        r"^\s*pub(\([^)]*\))?\s+(fn\s+build_custom_tools\b|use\s[^;]*(\bbuild_custom_tools\b|\*))",
+        extension_source,
+        re.MULTILINE,
+    ):
+        hooks["build_custom_tools"] = "extensions::build_custom_tools()"
     context["hooks"] = hooks
+    # The adapter hook also serves handwritten gRPC tools on a non-gRPC schema.
+    context["uses_grpc_adapter"] = context["has_grpc"] or "build_grpc_adapter" in hooks
 
     templates = {
         "Cargo.toml.j2": output_dir / "Cargo.toml",

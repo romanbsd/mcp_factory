@@ -2,7 +2,7 @@
 
 [workspace.dependencies]
 mcp-factory-core = { path = "{{ core_path }}" }
-{% if has_grpc %}
+{% if uses_grpc_adapter %}
 mcp-factory-grpc = { path = "{{ grpc_path }}" }
 {% endif %}
 tokio = { version = "1", features = ["full"] }
@@ -18,7 +18,7 @@ edition = "2021"
 
 [dependencies]
 mcp-factory-core.workspace = true
-{% if has_grpc %}
+{% if uses_grpc_adapter %}
 mcp-factory-grpc.workspace = true
 {% endif %}
 tokio.workspace = true

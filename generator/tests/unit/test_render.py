@@ -92,6 +92,28 @@ def test_main_matches_existing_extensions_signature(
     assert extension.read_text(encoding="utf-8").startswith(signature)
 
 
+@pytest.mark.parametrize(
+    "declaration",
+    [
+        "pub use high_level::build_custom_tools;",
+        "pub use high_level::{\n    build_custom_tools,\n    Other,\n};",
+        "pub use high_level::*;",
+        "pub(crate) fn build_custom_tools() -> Vec<CustomToolSpec> { Vec::new() }",
+    ],
+)
+def test_indirect_custom_tools_are_not_silently_dropped(
+    tmp_path: Path, declaration: str
+) -> None:
+    output = tmp_path / "server"
+    output.joinpath("src").mkdir(parents=True)
+    (output / "src" / "extensions.rs").write_text(f"mod high_level;\n{declaration}\n")
+
+    main = _render_empty(output)
+
+    assert "let custom_tools = extensions::build_custom_tools();" in main
+    assert ".custom_tools(&custom_tools)?" in main
+
+
 def test_extra_tools_hook_registers_tool_specs(tmp_path: Path) -> None:
     output = tmp_path / "server"
     output.joinpath("src").mkdir(parents=True)
@@ -350,7 +372,10 @@ def test_servers_without_task_tools_do_not_reference_them(tmp_path: Path) -> Non
     assert "task_tools" not in main
 
 
-def test_grpc_adapter_hook_supplies_the_shared_executor(tmp_path: Path) -> None:
+@pytest.mark.parametrize("descriptor_set", [b"descriptor", None])
+def test_grpc_adapter_hook_supplies_the_shared_executor(
+    tmp_path: Path, descriptor_set: bytes | None
+) -> None:
     output = tmp_path / "server"
     output.joinpath("src").mkdir(parents=True)
     (output / "src" / "extensions.rs").write_text(
@@ -363,9 +388,9 @@ def test_grpc_adapter_hook_supplies_the_shared_executor(tmp_path: Path) -> None:
         GenerationResult(
             tools=[],
             resources=[],
-            schema_kind="grpc",
+            schema_kind="grpc" if descriptor_set else "openapi",
             base_url=None,
-            descriptor_set=b"descriptor",
+            descriptor_set=descriptor_set,
         ),
         output_dir=output,
         crate_name="demo-mcp",
@@ -374,6 +399,9 @@ def test_grpc_adapter_hook_supplies_the_shared_executor(tmp_path: Path) -> None:
         transport="stdio",
     )
 
+    assert "mcp-factory-grpc.workspace = true" in (output / "Cargo.toml").read_text()
+    tools = (output / "src" / "tools.rs").read_text()
+    assert ("descriptors.pb" in tools) == (descriptor_set is not None)
     main = (output / "src" / "main.rs").read_text(encoding="utf-8")
     assert "    let grpc = extensions::build_grpc_adapter(&config)?;\n" in main
     assert ".grpc_executor(grpc)" in main
